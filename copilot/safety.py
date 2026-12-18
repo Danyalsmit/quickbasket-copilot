@@ -38,3 +38,12 @@ def mask_pii(text: str) -> str:
         text,
     )
     return text
+
+
+def mask_phone(phone: str) -> str:
+    """Mask one phone number, showing the first 4 and last 2 digits only.
+
+    Example: '0300-1234567' becomes '0300-*****67'.
+    """
+    digits = re.sub(r"\D", "", phone)
+    return f"{digits[:4]}-*****{digits[-2:]}"
