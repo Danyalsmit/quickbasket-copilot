@@ -308,3 +308,72 @@ class Store:
     def list_refunds(self) -> list[dict[str, Any]]:
         """Return all successful refunds in creation order."""
         return [dict(refund) for refund in self.refunds]
+
+    def create_ticket(
+        self,
+        summary: str,
+        category: str,
+        priority: str,
+        order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a numbered support ticket after validating every field.
+
+        The summary must be 1 to 200 characters and not whitespace-only.
+        Category must be one of order_status, refund, delivery_problem,
+        product_question, complaint or other. Priority must be one of low,
+        normal, high or urgent (both exact lowercase). An optional order ID
+        must be a valid order ID of an existing order. Returns
+        {'ok': True, 'ticket_id': 'T-0001'} or {'ok': False, 'error': str}.
+        A refused ticket uses no number and changes nothing.
+        """
+        if not isinstance(summary, str) or not summary.strip():
+            return {"ok": False, "error": "Ticket summary cannot be empty."}
+        if len(summary) > 200:
+            return {
+                "ok": False,
+                "error": "Ticket summary must be 1 to 200 characters.",
+            }
+
+        categories = {
+            "order_status",
+            "refund",
+            "delivery_problem",
+            "product_question",
+            "complaint",
+            "other",
+        }
+        if category not in categories:
+            return {"ok": False, "error": "Unknown ticket category."}
+
+        priorities = {"low", "normal", "high", "urgent"}
+        if priority not in priorities:
+            return {"ok": False, "error": "Unknown ticket priority."}
+
+        normalized_order_id: str | None = None
+        if order_id is not None:
+            normalized_order_id = normalize_order_id(order_id)
+            if (
+                normalized_order_id is None
+                or normalized_order_id not in self._orders_by_id
+            ):
+                return {
+                    "ok": False,
+                    "error": "Ticket order ID is invalid or not found.",
+                }
+
+        ticket_id = f"T-{self.next_ticket_number:04d}"
+        self.tickets.append(
+            {
+                "ticket_id": ticket_id,
+                "summary": summary,
+                "category": category,
+                "priority": priority,
+                "order_id": normalized_order_id,
+            }
+        )
+        self.next_ticket_number += 1
+        return {"ok": True, "ticket_id": ticket_id}
+
+    def list_tickets(self) -> list[dict[str, Any]]:
+        """Return all tickets in creation order."""
+        return [dict(ticket) for ticket in self.tickets]
