@@ -100,3 +100,35 @@ class Store:
             "delivery_fee": order["delivery_fee"],
             "total": order["total"],
         }
+
+    def find_products(self, query: str) -> list[dict[str, Any]]:
+        """Find up to 5 products whose name or SKU contains the query.
+
+        Matching ignores capitals and does not look at category. Results come
+        in the order they appear in the products file. An empty or blank
+        query returns an empty list.
+        """
+        if not isinstance(query, str):
+            return []
+        needle = query.strip().lower()
+        if not needle:
+            return []
+
+        matches: list[dict[str, Any]] = []
+        for product in self._products:
+            if (
+                needle in product["name"].lower()
+                or needle in product["sku"].lower()
+            ):
+                matches.append(
+                    {
+                        "sku": product["sku"],
+                        "name": product["name"],
+                        "category": product["category"],
+                        "price": product["price"],
+                        "in_stock": product["in_stock"],
+                    }
+                )
+                if len(matches) == 5:
+                    break
+        return matches
