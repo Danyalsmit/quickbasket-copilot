@@ -2,6 +2,7 @@
 
 import json
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -147,8 +148,10 @@ class Store:
         """Check whether one item line can be refunded and for how much.
 
         Refunds need a delivered order, a SKU on that order (case-insensitive),
-        an allowed reason fitting the product category, and return quantity
-        times the order line price (never the delivery fee). Returns
+        an allowed reason fitting the product category, a check within the
+        delivery-day limit (fresh 1 day, others 7; delivery day is day 0, and
+        today before delivery is refused), and return quantity times the order
+        line price (never the delivery fee). Returns
         {'eligible': bool, 'amount': int, 'message': str}; amount is 0 when
         not eligible.
         """
@@ -206,6 +209,37 @@ class Store:
                 "eligible": False,
                 "amount": 0,
                 "message": "That reason does not fit this product category.",
+            }
+
+        delivered_on = order.get("delivered_on")
+        if not delivered_on:
+            return {
+                "eligible": False,
+                "amount": 0,
+                "message": "This order has no delivery date.",
+            }
+        try:
+            checked_on = date.fromisoformat(self.today)
+            delivered_date = date.fromisoformat(delivered_on)
+        except ValueError:
+            return {
+                "eligible": False,
+                "amount": 0,
+                "message": "The delivery date is invalid.",
+            }
+        days_since_delivery = (checked_on - delivered_date).days
+        if days_since_delivery < 0:
+            return {
+                "eligible": False,
+                "amount": 0,
+                "message": "This order is not delivered yet.",
+            }
+        limit_days = 1 if category == "fresh" else 7
+        if days_since_delivery > limit_days:
+            return {
+                "eligible": False,
+                "amount": 0,
+                "message": "The refund time limit has passed.",
             }
 
         amount = line["qty"] * line["price"]
