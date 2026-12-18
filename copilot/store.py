@@ -147,13 +147,13 @@ class Store:
     ) -> dict[str, Any]:
         """Check whether one item line can be refunded and for how much.
 
-        Refunds need a delivered order, a SKU on that order (case-insensitive),
-        an allowed reason fitting the product category, a check within the
-        delivery-day limit (fresh 1 day, others 7; delivery day is day 0, and
-        today before delivery is refused), and return quantity times the order
-        line price (never the delivery fee). Returns
-        {'eligible': bool, 'amount': int, 'message': str}; amount is 0 when
-        not eligible.
+        Refunds need a delivered order, a SKU on that order (case-insensitive)
+        that has not already been refunded, an allowed reason fitting the
+        product category, a check within the delivery-day limit (fresh 1 day,
+        others 7; delivery day is day 0, and today before delivery is refused),
+        and return quantity times the order line price (never the delivery
+        fee). Returns {'eligible': bool, 'amount': int, 'message': str};
+        amount is 0 when not eligible.
         """
         normalized = normalize_order_id(order_id)
         order = self._orders_by_id.get(normalized) if normalized else None
@@ -184,6 +184,14 @@ class Store:
                 "eligible": False,
                 "amount": 0,
                 "message": "That item is not on this order.",
+            }
+
+        line_key = f"{order['order_id']}|{line['sku'].strip().upper()}"
+        if line_key in self.refunded_lines:
+            return {
+                "eligible": False,
+                "amount": 0,
+                "message": "This item has already been refunded.",
             }
 
         normalized_reason = _normalize_reason(reason)
@@ -248,3 +256,55 @@ class Store:
             "amount": amount,
             "message": "Refund is eligible.",
         }
+
+    def issue_refund(
+        self, order_id: str, sku: str, reason: str
+    ) -> dict[str, Any]:
+        """Re-check all refund rules, then record a numbered refund if eligible.
+
+        Returns {'ok': True, 'refund_id': 'RF-0001', 'amount': int} on success
+        or {'ok': False, 'error': str} when refused. A refused attempt uses no
+        number and changes nothing. Each order plus SKU line can be refunded
+        only once.
+        """
+        check = self.check_refund(order_id, sku, reason)
+        if not check["eligible"]:
+            return {"ok": False, "error": check["message"]}
+
+        normalized_order_id = normalize_order_id(order_id)
+        order = self._orders_by_id.get(normalized_order_id) if normalized_order_id else None
+        if order is None:
+            return {"ok": False, "error": "Order not found."}
+
+        wanted_sku = sku.strip().upper() if isinstance(sku, str) else ""
+        line = next(
+            (
+                item
+                for item in order["items"]
+                if item["sku"].strip().upper() == wanted_sku
+            ),
+            None,
+        )
+        if line is None:
+            return {"ok": False, "error": "That item is not on this order."}
+
+        line_key = f"{order['order_id']}|{line['sku'].strip().upper()}"
+        if line_key in self.refunded_lines:
+            return {"ok": False, "error": "This item has already been refunded."}
+
+        refund_id = f"RF-{self.next_refund_number:04d}"
+        refund = {
+            "refund_id": refund_id,
+            "order_id": order["order_id"],
+            "sku": line["sku"].strip(),
+            "reason": _normalize_reason(reason),
+            "amount": check["amount"],
+        }
+        self.refunds.append(refund)
+        self.refunded_lines.add(line_key)
+        self.next_refund_number += 1
+        return {"ok": True, "refund_id": refund_id, "amount": check["amount"]}
+
+    def list_refunds(self) -> list[dict[str, Any]]:
+        """Return all successful refunds in creation order."""
+        return [dict(refund) for refund in self.refunds]
