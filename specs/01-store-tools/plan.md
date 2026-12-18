@@ -5,7 +5,7 @@
 > A plan says HOW. Do not add new rules here. If a rule is missing, add it to the spec first.
 
 ## 1. Approach
-Build Feature 1 as plain Python, with no AI and no model. Write the tests for each acceptance criterion first, then build the code. `copilot/safety.py` holds the personal-data masking, and `copilot/store.py` holds order ID normalising and the `Store` class. Each `Store` loads the given data files read-only per instance and keeps its own tickets, refunds, refunded item lines, number counters and today date, so two stores never share state and tests pass `today="2026-12-21"` explicitly (no `.env` needed).
+Build Feature 1 as plain Python, with no AI and no model. Write the tests for each acceptance criterion first, then build the code. `copilot/safety.py` holds the personal-data masking, and `copilot/store.py` holds order ID normalising and the `Store` class. `mask_pii` matches the 16-digit card pattern first, then CNIC, then email, then phone, so a card starting with 0300 becomes [CARD] (not a partial [PHONE]) and a CNIC like 12345-1234567-1 is never read as a phone number. Each `Store` loads the given data files read-only per instance and keeps its own tickets, refunds, refunded item lines, number counters and today date, so two stores never share state and tests pass `today="2026-12-21"` explicitly (no `.env` needed).
 
 ## 2. Files
 | File | New or changed | What it does |
@@ -13,7 +13,6 @@ Build Feature 1 as plain Python, with no AI and no model. Write the tests for ea
 | copilot/safety.py | new | `mask_pii(text)` for R5 labels and `mask_phone(phone)` for the R3 phone format |
 | copilot/store.py | new | `normalize_order_id(text)` and `Store`: loads orders and products; orders, products, refunds and tickets (R1 to R18) |
 | tests/test_store.py | new | one test per acceptance criterion R1-a to R18-d, plus edge-case tests |
-| specs/01-store-tools/plan.md | changed | this plan |
 
 ## 3. Data
 ```
@@ -161,6 +160,7 @@ All Feature 1 tests live in `tests/test_store.py` and never call the real model.
 ## 7. Risks
 - Off-by-one in the delivery-day limit (delivery day = day 0). Tests cover day 0, 1, 2, 7, 8 and 11, a custom store today date, and today before the delivery date.
 - Masking too little or too much (phone formats, emails, a 16-digit card being partly seen as a phone). Tests cover each label, an unchanged text, and the 16-digit card starting with 0300.
+- Phone, CNIC, email and card patterns overlapping each other (a CNIC or a card read as a phone). Tests R5-b and R5-f cover this.
 - Shared mutable state or counters leaking between stores if class attributes or globals are used. Each Store keeps its own lists, refunded lines, counters and today date; R18 tests use two stores.
 - Using the wrong price or category (order line price for the refund amount, product file for name and category). Tests use multi-quantity lines with a delivery fee.
 - Refused refunds or tickets still using a number or changing a list. Tests check that refused attempts leave counters and lists untouched.
