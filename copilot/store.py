@@ -25,6 +25,14 @@ def normalize_order_id(text: str) -> str | None:
     return f"QB-{match.group(1)}"
 
 
+def _normalize_reason(reason: str) -> str:
+    """Normalise a refund reason: trim, lowercase, spaces/dashes to underscore."""
+    if not isinstance(reason, str):
+        return ""
+    cleaned = reason.strip().lower()
+    return re.sub(r"[ -]+", "_", cleaned)
+
+
 class Store:
     """A QuickBasket store with its own loaded data, tickets and refunds."""
 
@@ -132,3 +140,77 @@ class Store:
                 if len(matches) == 5:
                     break
         return matches
+
+    def check_refund(
+        self, order_id: str, sku: str, reason: str
+    ) -> dict[str, Any]:
+        """Check whether one item line can be refunded and for how much.
+
+        Refunds need a delivered order, a SKU on that order (case-insensitive),
+        an allowed reason fitting the product category, and return quantity
+        times the order line price (never the delivery fee). Returns
+        {'eligible': bool, 'amount': int, 'message': str}; amount is 0 when
+        not eligible.
+        """
+        normalized = normalize_order_id(order_id)
+        order = self._orders_by_id.get(normalized) if normalized else None
+        if order is None:
+            return {
+                "eligible": False,
+                "amount": 0,
+                "message": "Order not found.",
+            }
+        if order["status"] != "delivered":
+            return {
+                "eligible": False,
+                "amount": 0,
+                "message": "Refunds are only allowed for delivered orders.",
+            }
+
+        wanted_sku = sku.strip().upper() if isinstance(sku, str) else ""
+        line = next(
+            (
+                item
+                for item in order["items"]
+                if item["sku"].strip().upper() == wanted_sku
+            ),
+            None,
+        )
+        if line is None or not wanted_sku:
+            return {
+                "eligible": False,
+                "amount": 0,
+                "message": "That item is not on this order.",
+            }
+
+        normalized_reason = _normalize_reason(reason)
+        category_rules: dict[str, set[str]] = {
+            "damaged": {"fresh", "grocery", "household", "electronics"},
+            "wrong_item": {"fresh", "grocery", "household", "electronics"},
+            "missing": {"fresh", "grocery", "household", "electronics"},
+            "expired": {"fresh", "grocery"},
+            "not_working": {"electronics"},
+            "changed_mind": {"grocery", "household"},
+        }
+        if normalized_reason not in category_rules:
+            return {
+                "eligible": False,
+                "amount": 0,
+                "message": "That refund reason is not allowed.",
+            }
+
+        product = self._products_by_sku.get(line["sku"].strip().upper(), {})
+        category = product.get("category", "")
+        if category not in category_rules[normalized_reason]:
+            return {
+                "eligible": False,
+                "amount": 0,
+                "message": "That reason does not fit this product category.",
+            }
+
+        amount = line["qty"] * line["price"]
+        return {
+            "eligible": True,
+            "amount": amount,
+            "message": "Refund is eligible.",
+        }
