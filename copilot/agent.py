@@ -1,0 +1,132 @@
+"""LangChain agent, tools and instructions for the QuickBasket Support Copilot."""
+
+import json
+from typing import Any
+
+from langchain_core.tools import BaseTool, tool
+
+from copilot.store import Store
+
+TOOL_NAMES = [
+    "get_order",
+    "find_products",
+    "check_refund",
+    "issue_refund",
+    "create_ticket",
+]
+
+
+def _system_prompt(store: Store) -> str:
+    """Build the agent instructions from store policies, today's date and rules."""
+    policies = (store.data_dir / "policies.md").read_text(encoding="utf-8")
+    return f"""You are the QuickBasket Support Copilot for QuickBasket in Karachi.
+
+Today's date is {store.today}.
+
+Behaviour rules:
+- Use a tool for every order fact such as status, dates, items, prices,
+  delivery fee or total, and for product, refund and ticket details.
+  Never invent an order, price or date; state only what a tool returned.
+- Check a refund with the check_refund tool before promising it. Use
+  issue_refund only for an eligible refund, and never promise a refund before
+  the check confirms it.
+- Reply in the customer's language: English, Urdu or Roman Urdu.
+- Talk only about QuickBasket orders, products, delivery and refunds.
+- Create a ticket with the create_ticket tool when you cannot solve the
+  problem, for example a cancellation, which staff handle.
+
+Tool inputs use these exact words:
+- Refund reasons: damaged, wrong_item, missing, expired, not_working, changed_mind.
+- Ticket categories: order_status, refund, delivery_problem, product_question, complaint, other.
+- Ticket priorities: low, normal, high, urgent.
+
+Store policies:
+{policies}"""
+
+
+def _json_text(value: Any) -> str:
+    """Return one tool result serialised as text for the model."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _build_tools(store: Store) -> list[BaseTool]:
+    """Build the five agreed tools for one store as closures over that store."""
+    @tool
+    def get_order(order_id: str) -> str:
+        """Look up one QuickBasket order by its `order_id` and return its details.
+
+        Use this tool whenever you need order facts such as status, dates,
+        items, prices, delivery fee, total or masked customer details. It
+        returns the order as JSON, or a not-found message when no matching
+        order exists. The `order_id` input is the order ID to look up, for
+        example QB-1001.
+        """
+        order = store.get_order(order_id)
+        if order is None:
+            return _json_text({"error": "Order not found."})
+        return _json_text(order)
+
+    @tool
+    def find_products(query: str) -> str:
+        """Search QuickBasket products by `query` and return up to five matches.
+
+        Use this tool when a customer asks what products QuickBasket sells,
+        whether an item is in stock, or what an item costs. The `query` input
+        is the search text matched against product names and SKUs; an empty
+        or blank query returns no products. Results come back as JSON.
+        """
+        return _json_text(store.find_products(query))
+
+    @tool
+    def check_refund(order_id: str, sku: str, reason: str) -> str:
+        """Check whether one item line is eligible for a refund before promising it.
+
+        Use this tool to check refund eligibility, the allowed amount and the
+        reason message before telling a customer a refund is possible. The
+        `order_id` input is the order to check, `sku` is the product SKU on
+        that order, and `reason` is the refund reason such as damaged,
+        wrong_item, missing, expired, not_working or changed_mind. Returns
+        eligible, amount and message as JSON.
+        """
+        return _json_text(store.check_refund(order_id, sku, reason))
+
+    @tool
+    def issue_refund(order_id: str, sku: str, reason: str) -> str:
+        """Issue a refund for one item line after the store re-checks its rules.
+
+        Use this tool only when the customer asks for a refund and the order,
+        item and reason are known; moving money requires staff approval. The
+        `order_id` input is the delivered order, `sku` is the product SKU on
+        that order, and `reason` is the refund reason such as damaged,
+        wrong_item, missing, expired, not_working or changed_mind. Returns
+        the refund number and amount, or the error text, as JSON.
+        """
+        return _json_text(store.issue_refund(order_id, sku, reason))
+
+    @tool
+    def create_ticket(
+        summary: str,
+        category: str,
+        priority: str,
+        order_id: str | None = None,
+    ) -> str:
+        """Create a support ticket when the customer's problem needs staff help.
+
+        Use this tool when the copilot cannot solve the problem, for example a
+        cancellation, or when the customer asks for a ticket. The `summary`
+        input is a short one-line description of the issue; `category` is one
+        of order_status, refund, delivery_problem, product_question, complaint
+        or other; `priority` is low, normal, high or urgent; and `order_id` is
+        an optional related order ID. Returns the ticket number or error text.
+        """
+        return _json_text(
+            store.create_ticket(summary, category, priority, order_id)
+        )
+
+    return [
+        get_order,
+        find_products,
+        check_refund,
+        issue_refund,
+        create_ticket,
+    ]
