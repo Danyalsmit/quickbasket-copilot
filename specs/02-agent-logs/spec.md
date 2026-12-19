@@ -56,7 +56,7 @@ QuickBasket's small support team needs one terminal copilot that answers custome
 
   The three guardrail events are defined here for the log format; the blocking rules that write them are Feature 3.
 - L4: Personal data is hidden in every text before it is written, with the R5 labels `[PHONE]`, `[CNIC]`, `[EMAIL]`, `[CARD]`, also inside dicts and lists. The API key is never logged. Every text is cut to at most 500 characters, except `guardrail_blocked` text, which is cut to 200. `chars` is the length of the customer message as received, before masking and before the cut. The log writer does the masking and the cutting, so no caller can write a longer or unmasked text.
-- L5: Every tool call logs `tool` (the exact tool name), `args` (the exact inputs, masked), `ok` (true when the tool returned its documented result, false when it broke) and `ms` (how long it took, in whole milliseconds, never negative). This is logged for success and failure.
+- L5: Every tool call logs `tool` (the exact tool name), `args` (the exact inputs, masked), `ok` and `ms` (how long it took, in whole milliseconds, never negative). `ok` is false only when the tool raised an error; a normal refusal (not found, not eligible, refused ticket) is `ok` true. This is logged for success and failure.
 - L6: Every staff decision logs `approval` with `tool` (the tool the decision is about, `issue_refund`), `decision` (`approve`, `reject` or `auto`) and `reason` (the staff's reason, masked). `approve` and `auto` count as approved; `reject` counts as rejected.
 - L7: The summary has exactly these 8 keys, all whole numbers:
 
@@ -90,13 +90,13 @@ QuickBasket's small support team needs one terminal copilot that answers custome
 - R25-e: Given the instructions, then they say to reply in the customer's language (English, Urdu or Roman Urdu), to talk only about QuickBasket orders, products, delivery and refunds, and to create a ticket when the problem cannot be solved.
 - R25-f: Given the instructions, then they list the exact tool reasons `damaged`, `wrong_item`, `missing`, `expired`, `not_working`, `changed_mind`.
 - R25-g: Given the instructions, then they list the six ticket categories `order_status`, `refund`, `delivery_problem`, `product_question`, `complaint`, `other` and the four priorities `low`, `normal`, `high`, `urgent`.
-- R25-h: Given QB-1006 is `placed` and the customer asks "Please cancel my order QB-1006", when the copilot answers, then it creates a ticket with order ID QB-1006 (category `order_status`), the ticket list shows it, and no refund is issued.
+- R25-h: Given QB-1006 is `placed` and the customer asks "Please cancel my order QB-1006", when the copilot answers, then it creates a ticket with order ID QB-1006 (category `order_status`), the ticket list shows it, and no refund is issued (the test scripts the fake model to call `create_ticket`).
 - R26-a: Given a chat where the customer said "My order is QB-1001", when the next message in the same chat says "What did I order?", then the model receives both messages in order, including the first one.
 - R26-b: Given chat A where QB-1001 was looked up, when a second chat B with a different chat ID asks "What did I order?", then the model in chat B receives only B's message and no message or tool result from chat A.
 - R26-c: Given `get_order` returned QB-1001 (delivered 2026-12-20), when the next message in the same chat says "When was it delivered?", then the model's messages still contain the earlier `get_order` result for QB-1001.
 - R26-d: Given a chat with 3 messages and the chat ID `chat-1`, when the staff types `new`, then a new chat starts with a new chat ID, the model receives no messages from the old chat, and the next log lines carry the new chat ID.
 - R27-a: Given the customer message "Where is my order QB-1001?", when the chat runs, then the terminal shows a tool step naming `get_order` and its input `QB-1001` before the reply.
-- R27-b: Given a turn whose reply arrives in several stream updates, when the chat prints the answer, then no part of the reply is printed before the run finishes and the full reply is printed once.
+- R27-b: Given a run with tool steps, when the chat prints, then the reply text appears exactly once and only after the run has finished.
 - R27-c: Given a message that makes the copilot call `get_order` and then `find_products`, when the chat runs, then both tool steps are shown in the order they ran and the reply is still printed once at the end.
 - R27-d: Given a running chat, when the staff types `new` or `  NEW  `, then a new chat starts with a new chat ID and earlier messages are forgotten.
 - R27-e: Given a running chat, when the staff types `exit` or `  EXIT  `, then the command stops and returns to the terminal prompt without an error.
