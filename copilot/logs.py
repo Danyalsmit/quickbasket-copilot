@@ -61,3 +61,61 @@ def log_event(
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(line, ensure_ascii=False) + "\n")
     return line
+
+
+def summarize_logs(path: str | Path) -> dict[str, int]:
+    """Count the eight documented figures from one JSON Lines log file.
+
+    A missing or empty file gives all zeros. Blank lines and lines that are not
+    valid JSON objects are skipped without stopping the count.
+    """
+    summary = {
+        "messages_in": 0,
+        "messages_out": 0,
+        "tool_calls": 0,
+        "tool_errors": 0,
+        "blocked": 0,
+        "refunds_approved": 0,
+        "refunds_rejected": 0,
+        "errors": 0,
+    }
+    path = Path(path)
+    try:
+        handle = path.open("r", encoding="utf-8")
+    except FileNotFoundError:
+        return summary
+
+    with handle:
+        for raw in handle:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                line = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(line, dict):
+                continue
+
+            event = line.get("event")
+            if event == "message_in":
+                summary["messages_in"] += 1
+            elif event == "message_out":
+                summary["messages_out"] += 1
+            elif event == "tool_call":
+                summary["tool_calls"] += 1
+                if line.get("ok") is False:
+                    summary["tool_errors"] += 1
+            elif event in ("guardrail_blocked", "prompt_leak_blocked"):
+                summary["blocked"] += 1
+            elif event == "approval" and line.get("tool") == "issue_refund":
+                decision = line.get("decision")
+                if decision in ("approve", "auto"):
+                    summary["refunds_approved"] += 1
+                elif decision == "reject":
+                    summary["refunds_rejected"] += 1
+
+            if line.get("level") == "ERROR":
+                summary["errors"] += 1
+
+    return summary
