@@ -5,9 +5,11 @@ from pathlib import Path
 from typing import Any
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import ToolCallRequest, ToolErrorMiddleware
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 
+from copilot.logs import log_event
 from copilot.store import Store
 
 TOOL_NAMES = [
@@ -135,6 +137,36 @@ def _build_tools(store: Store) -> list[BaseTool]:
     ]
 
 
+def _tool_error_middleware(log_path: str | Path) -> ToolErrorMiddleware:
+    """Build outer tool middleware that logs errors and returns a safe message."""
+    def on_error(exc: Exception, request: ToolCallRequest) -> str:
+        """Log one tool exception and tell the model to apologise and offer a ticket."""
+        tool_name = request.tool_call["name"]
+        thread_id: str | None = None
+        config = getattr(request.runtime, "config", None)
+        if isinstance(config, dict):
+            configurable = config.get("configurable")
+            if isinstance(configurable, dict):
+                raw_thread_id = configurable.get("thread_id")
+                if raw_thread_id is not None:
+                    thread_id = str(raw_thread_id)
+
+        log_event(
+            log_path,
+            "error",
+            level="ERROR",
+            where=f"tool:{tool_name}",
+            error=str(exc),
+            thread_id=thread_id,
+        )
+        return (
+            f"The {tool_name} tool failed unexpectedly. Apologise to the "
+            "customer and offer to create a support ticket."
+        )
+
+    return ToolErrorMiddleware(on_error=on_error)
+
+
 def build_agent(
     model: Any,
     store: Store,
@@ -145,7 +177,7 @@ def build_agent(
 
     The agent gets the five agreed tools, the system prompt and a checkpointer
     for per-thread memory. When no checkpointer is passed, a new in-memory
-    saver is created for this agent. The log path is kept for tool logging.
+    saver is created for this agent. The log path is used for tool errors.
     """
     saver = checkpointer if checkpointer is not None else InMemorySaver()
     return create_agent(
@@ -153,4 +185,5 @@ def build_agent(
         tools=_build_tools(store),
         system_prompt=_system_prompt(store),
         checkpointer=saver,
+        middleware=[_tool_error_middleware(log_path)],
     )
