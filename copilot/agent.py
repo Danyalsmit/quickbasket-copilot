@@ -1,9 +1,12 @@
 """LangChain agent, tools and instructions for the QuickBasket Support Copilot."""
 
 import json
+from pathlib import Path
 from typing import Any
 
+from langchain.agents import create_agent
 from langchain_core.tools import BaseTool, tool
+from langgraph.checkpoint.memory import InMemorySaver
 
 from copilot.store import Store
 
@@ -130,3 +133,24 @@ def _build_tools(store: Store) -> list[BaseTool]:
         issue_refund,
         create_ticket,
     ]
+
+
+def build_agent(
+    model: Any,
+    store: Store,
+    checkpointer: Any = None,
+    log_path: str | Path = "logs/copilot.jsonl",
+) -> Any:
+    """Build the support agent for one store using the passed model only.
+
+    The agent gets the five agreed tools, the system prompt and a checkpointer
+    for per-thread memory. When no checkpointer is passed, a new in-memory
+    saver is created for this agent. The log path is kept for tool logging.
+    """
+    saver = checkpointer if checkpointer is not None else InMemorySaver()
+    return create_agent(
+        model=model,
+        tools=_build_tools(store),
+        system_prompt=_system_prompt(store),
+        checkpointer=saver,
+    )
