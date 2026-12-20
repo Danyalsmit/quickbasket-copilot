@@ -1,11 +1,17 @@
 """LangChain agent, tools and instructions for the QuickBasket Support Copilot."""
 
 import json
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import ToolCallRequest, ToolErrorMiddleware
+from langchain.agents.middleware import (
+    ToolCallRequest,
+    ToolErrorMiddleware,
+    wrap_tool_call,
+)
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -137,27 +143,30 @@ def _build_tools(store: Store) -> list[BaseTool]:
     ]
 
 
+def _request_thread_id(request: ToolCallRequest) -> str | None:
+    """Return the chat thread ID from a tool call request, if present."""
+    config = getattr(request.runtime, "config", None)
+    if isinstance(config, dict):
+        configurable = config.get("configurable")
+        if isinstance(configurable, dict):
+            raw_thread_id = configurable.get("thread_id")
+            if raw_thread_id is not None:
+                return str(raw_thread_id)
+    return None
+
+
 def _tool_error_middleware(log_path: str | Path) -> ToolErrorMiddleware:
     """Build outer tool middleware that logs errors and returns a safe message."""
     def on_error(exc: Exception, request: ToolCallRequest) -> str:
         """Log one tool exception and tell the model to apologise and offer a ticket."""
         tool_name = request.tool_call["name"]
-        thread_id: str | None = None
-        config = getattr(request.runtime, "config", None)
-        if isinstance(config, dict):
-            configurable = config.get("configurable")
-            if isinstance(configurable, dict):
-                raw_thread_id = configurable.get("thread_id")
-                if raw_thread_id is not None:
-                    thread_id = str(raw_thread_id)
-
         log_event(
             log_path,
             "error",
             level="ERROR",
             where=f"tool:{tool_name}",
             error=str(exc),
-            thread_id=thread_id,
+            thread_id=_request_thread_id(request),
         )
         return (
             f"The {tool_name} tool failed unexpectedly. Apologise to the "
@@ -165,6 +174,40 @@ def _tool_error_middleware(log_path: str | Path) -> ToolErrorMiddleware:
         )
 
     return ToolErrorMiddleware(on_error=on_error)
+
+
+def _tool_logging_middleware(log_path: str | Path) -> Any:
+    """Build tool middleware that logs each call with masked args, ok and ms."""
+    @wrap_tool_call
+    def log_tool_call(
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Any],
+    ) -> Any:
+        """Log one tool call and re-raise errors for the outer error wrapper."""
+        tool_name = request.tool_call["name"]
+        raw_args = request.tool_call.get("args")
+        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        thread_id = _request_thread_id(request)
+        started = time.perf_counter()
+        ok = False
+        try:
+            result = handler(request)
+            ok = True
+            return result
+        finally:
+            elapsed = time.perf_counter() - started
+            ms = max(0, int(round(elapsed * 1000)))
+            log_event(
+                log_path,
+                "tool_call",
+                thread_id=thread_id,
+                tool=tool_name,
+                args=args,
+                ok=ok,
+                ms=ms,
+            )
+
+    return log_tool_call
 
 
 def build_agent(
@@ -177,7 +220,8 @@ def build_agent(
 
     The agent gets the five agreed tools, the system prompt and a checkpointer
     for per-thread memory. When no checkpointer is passed, a new in-memory
-    saver is created for this agent. The log path is used for tool errors.
+    saver is created for this agent. The log path is used for tool calls and
+    tool errors.
     """
     saver = checkpointer if checkpointer is not None else InMemorySaver()
     return create_agent(
@@ -185,5 +229,8 @@ def build_agent(
         tools=_build_tools(store),
         system_prompt=_system_prompt(store),
         checkpointer=saver,
-        middleware=[_tool_error_middleware(log_path)],
+        middleware=[
+            _tool_error_middleware(log_path),
+            _tool_logging_middleware(log_path),
+        ],
     )
