@@ -74,7 +74,7 @@ def _chat_loop(
     while True:
         try:
             raw_text = input("you> ")
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             break
         text = raw_text.strip()
         if not text:
