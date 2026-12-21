@@ -10,7 +10,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 
 from copilot.agent import build_agent
 from copilot.config import get_model
-from copilot.logs import log_event, summarize_logs
+from copilot.logs import summarize_logs
 from copilot.store import Store
 
 
@@ -87,10 +87,8 @@ def _chat_loop(
             print("(new chat)")
             continue
 
-        log_event(log_path, "message_in", thread_id=thread_id, text=raw_text)
         reply = _run_chat_turn(agent, raw_text, thread_id)
         print(f"copilot> {reply}")
-        log_event(log_path, "message_out", thread_id=thread_id, text=reply)
 
 
 def _print_summary(path: str | Path) -> None:

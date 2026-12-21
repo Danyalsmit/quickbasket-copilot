@@ -9,17 +9,22 @@ from typing import Any
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
+    AgentMiddleware,
+    AgentState,
     PIIMatch,
     PIIMiddleware,
     ToolCallRequest,
     ToolErrorMiddleware,
+    hook_config,
     wrap_tool_call,
 )
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.config import get_config
 
 from copilot.logs import log_event
+from copilot.safety import check_input
 from copilot.store import Store
 
 TOOL_NAMES = [
@@ -29,6 +34,11 @@ TOOL_NAMES = [
     "issue_refund",
     "create_ticket",
 ]
+
+_BLOCKED_REPLY = (
+    "Sorry, I can't help with that. I can help with your QuickBasket "
+    "orders, products, delivery and refunds."
+)
 
 
 def _system_prompt(store: Store) -> str:
@@ -224,6 +234,181 @@ def _tool_logging_middleware(log_path: str | Path) -> Any:
     return log_tool_call
 
 
+def _current_thread_id() -> str | None:
+    """Return the active chat thread ID from the LangGraph run config."""
+    try:
+        config = get_config()
+    except RuntimeError:
+        return None
+    configurable = config.get("configurable")
+    if isinstance(configurable, dict):
+        raw_thread_id = configurable.get("thread_id")
+        if raw_thread_id is not None:
+            return str(raw_thread_id)
+    return None
+
+
+def _thread_state_entry(
+    thread_state: dict[str, dict[str, Any]],
+    thread_id: str | None,
+) -> dict[str, Any]:
+    """Return the per-chat guardrail counters, creating them on first use."""
+    key = thread_id if thread_id is not None else ""
+    return thread_state.setdefault(
+        key,
+        {"blocks": 0, "flagged": False, "refund_requests": 0},
+    )
+
+
+def _record_block(
+    store: Store,
+    log_path: str | Path,
+    thread_state: dict[str, dict[str, Any]],
+    thread_id: str | None,
+) -> None:
+    """Count one blocked message and flag the chat once at three blocks."""
+    entry = _thread_state_entry(thread_state, thread_id)
+    entry["blocks"] = int(entry.get("blocks", 0)) + 1
+    if entry["blocks"] < 3 or entry.get("flagged"):
+        return
+    result = store.create_ticket("Chat blocked 3 times", "other", "high")
+    if isinstance(result, dict) and result.get("ok"):
+        entry["flagged"] = True
+        log_event(
+            log_path,
+            "chat_flagged",
+            level="WARNING",
+            thread_id=thread_id,
+            ticket_id=result.get("ticket_id"),
+        )
+
+
+class _InputGuardMiddleware(AgentMiddleware):
+    """Input guard and turn logger for one agent's G1 to G4 rules."""
+
+    def __init__(
+        self,
+        store: Store,
+        log_path: str | Path,
+        thread_state: dict[str, dict[str, Any]],
+    ) -> None:
+        """Keep the store, log path and per-agent chat counter map."""
+        super().__init__()
+        self.store = store
+        self.log_path = log_path
+        self.thread_state = thread_state
+
+    @hook_config(can_jump_to=["end"])
+    def before_model(
+        self,
+        state: AgentState[Any],
+        runtime: Any,
+    ) -> dict[str, Any] | None:
+        """Log and check each new customer message before any model call."""
+        messages = state.get("messages") or []
+        if not messages:
+            return None
+        message = messages[-1]
+        if not isinstance(message, HumanMessage):
+            return None
+        raw_text = (
+            message.content
+            if isinstance(message.content, str)
+            else str(message.content)
+        )
+        thread_id = _current_thread_id()
+        log_event(
+            self.log_path,
+            "message_in",
+            thread_id=thread_id,
+            text=raw_text,
+        )
+        rule = check_input(raw_text)
+        if rule is None:
+            return None
+
+        log_event(
+            self.log_path,
+            "guardrail_blocked",
+            level="WARNING",
+            thread_id=thread_id,
+            rule=rule,
+            text=raw_text,
+        )
+        log_event(
+            self.log_path,
+            "message_out",
+            thread_id=thread_id,
+            text=_BLOCKED_REPLY,
+        )
+        _record_block(
+            self.store,
+            self.log_path,
+            self.thread_state,
+            thread_id,
+        )
+        return {
+            "messages": [
+                RemoveMessage(id=str(message.id)),
+                AIMessage(content=_BLOCKED_REPLY),
+            ],
+            "jump_to": "end",
+        }
+
+    @hook_config(can_jump_to=["end"])
+    async def abefore_model(
+        self,
+        state: AgentState[Any],
+        runtime: Any,
+    ) -> dict[str, Any] | None:
+        """Async version of the input guard used by async agent runs."""
+        return self.before_model(state, runtime)
+
+    def after_agent(
+        self,
+        state: AgentState[Any],
+        runtime: Any,
+    ) -> dict[str, Any] | None:
+        """Log the normal final reply once after any model and PII checks."""
+        messages = state.get("messages") or []
+        if not messages:
+            return None
+        message = messages[-1]
+        if not isinstance(message, AIMessage):
+            return None
+        text = (
+            message.content
+            if isinstance(message.content, str)
+            else str(message.content)
+        )
+        if text == _BLOCKED_REPLY:
+            return None
+        log_event(
+            self.log_path,
+            "message_out",
+            thread_id=_current_thread_id(),
+            text=text,
+        )
+        return None
+
+    async def aafter_agent(
+        self,
+        state: AgentState[Any],
+        runtime: Any,
+    ) -> dict[str, Any] | None:
+        """Async version of the normal reply logger."""
+        return self.after_agent(state, runtime)
+
+
+def _input_guard_middleware(
+    store: Store,
+    log_path: str | Path,
+    thread_state: dict[str, dict[str, Any]],
+) -> AgentMiddleware:
+    """Build the first middleware that guards and logs customer messages."""
+    return _InputGuardMiddleware(store, log_path, thread_state)
+
+
 def _r5_detector(
     pii_type: str,
     patterns: tuple[str, ...],
@@ -353,14 +538,14 @@ def build_agent(
     tool errors.
     """
     saver = checkpointer if checkpointer is not None else InMemorySaver()
+    thread_state: dict[str, dict[str, Any]] = {}
     return create_agent(
         model=model,
         tools=_build_tools(store),
         system_prompt=_system_prompt(store),
         checkpointer=saver,
         middleware=[
-            # Middleware slot 1 is reserved for the input guard (Task 4).
-            # Middleware slot 2: G7 PII masking on model input and output.
+            _input_guard_middleware(store, log_path, thread_state),
             *_pii_middleware(),
             _tool_error_middleware(log_path),
             _tool_logging_middleware(log_path),
