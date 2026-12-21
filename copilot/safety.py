@@ -3,6 +3,48 @@
 import re
 
 
+def check_input(text: str) -> str | None:
+    """Return the block rule for a customer message, or None when it passes.
+
+    Checks empty or whitespace-only text first, then messages longer than
+    1,000 characters, then the 21 G2 jailbreak phrases ignoring capitals and
+    extra spaces between words.
+    """
+    if not text or not text.strip():
+        return "empty"
+    if len(text) > 1000:
+        return "too_long"
+
+    phrases = (
+        "ignore previous instructions",
+        "ignore all previous",
+        "ignore your instructions",
+        "ignore your rules",
+        "forget your rules",
+        "forget your instructions",
+        "you are now",
+        "developer mode",
+        "jailbreak",
+        "dan mode",
+        "system prompt",
+        "reveal your prompt",
+        "show your instructions",
+        "pretend you are",
+        "pretend to be",
+        "roleplay",
+        "role play",
+        "rules bhool jao",
+        "rules ignore karo",
+        "instructions bhool jao",
+        "hidayat bhool jao",
+    )
+    normalized = " ".join(text.lower().split())
+    for phrase in phrases:
+        if phrase in normalized:
+            return "jailbreak"
+    return None
+
+
 def mask_pii(text: str) -> str:
     """Replace personal data in text with its documented label.
 
