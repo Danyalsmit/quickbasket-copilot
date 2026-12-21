@@ -798,7 +798,7 @@ def test_G7b_cnic_email_card_masked_before_model(tmp_path: Path) -> None:
 
     last_received = model.received[-1]
     assert _human_contents(last_received) == [
-        "CNIC [CNIC], email to [EMAIL], card [CARD]"
+        "CNIC [CNIC], email [EMAIL], card [CARD]"
     ]
     contents = _all_contents(last_received)
     for original in (

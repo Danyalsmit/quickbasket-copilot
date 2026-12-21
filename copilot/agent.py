@@ -1,6 +1,7 @@
 """LangChain agent, tools and instructions for the QuickBasket Support Copilot."""
 
 import json
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -8,10 +9,13 @@ from typing import Any
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
+    PIIMatch,
+    PIIMiddleware,
     ToolCallRequest,
     ToolErrorMiddleware,
     wrap_tool_call,
 )
+from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -220,6 +224,121 @@ def _tool_logging_middleware(log_path: str | Path) -> Any:
     return log_tool_call
 
 
+def _r5_detector(
+    pii_type: str,
+    patterns: tuple[str, ...],
+) -> Callable[[str], list[PIIMatch]]:
+    """Build a custom detector for one R5 PII type from its patterns."""
+    compiled = tuple(re.compile(pattern) for pattern in patterns)
+
+    def detect(text: str) -> list[PIIMatch]:
+        """Return every configured R5 pattern match in text."""
+        matches: list[PIIMatch] = []
+        for pattern in compiled:
+            for match in pattern.finditer(text):
+                matches.append(
+                    {
+                        "type": pii_type,
+                        "value": match.group(0),
+                        "start": match.start(),
+                        "end": match.end(),
+                    }
+                )
+        return matches
+
+    return detect
+
+
+class _R5LabelPIIMiddleware(PIIMiddleware):
+    """PIIMiddleware that uses exact R5 labels and only edits message text."""
+
+    def _replace_matches(self, text: str, matches: list[PIIMatch]) -> str:
+        """Replace detected PII with exact labels, leaving other text alone."""
+        for match in sorted(
+            matches,
+            key=lambda item: item["start"],
+            reverse=True,
+        ):
+            label = f"[{match['type'].upper()}]"
+            text = (
+                text[: match["start"]]
+                + label
+                + text[match["end"] :]
+            )
+        return text
+
+    def _process_content(
+        self,
+        content: str | list[str | dict[str, Any]],
+    ) -> tuple[str | list[str | dict[str, Any]], bool]:
+        """Apply R5 labels to text while preserving the content shape."""
+        if isinstance(content, str):
+            matches = self.detector(content)
+            if not matches:
+                return content, False
+            return self._replace_matches(content, matches), True
+
+        new_blocks: list[str | dict[str, Any]] = []
+        changed = False
+        for block in content:
+            new_block: str | dict[str, Any] = block
+            text = block if isinstance(block, str) else block.get("text")
+            if isinstance(text, str) and (matches := self.detector(text)):
+                redacted = self._replace_matches(text, matches)
+                new_block = (
+                    redacted
+                    if isinstance(block, str)
+                    else {**block, "text": redacted}
+                )
+                changed = True
+            new_blocks.append(new_block)
+        return (new_blocks, True) if changed else (content, False)
+
+    def _redact_message(self, message: BaseMessage) -> BaseMessage:
+        """Return a copy with only message content masked by R5 labels."""
+        if not message.content:
+            return message
+        content, changed = self._process_content(message.content)
+        if not changed:
+            return message
+        return message.model_copy(update={"content": content})
+
+
+def _pii_middleware() -> list[PIIMiddleware]:
+    """Build R5 PII middleware for phone, CNIC, email and card in and out."""
+    patterns = (
+        (
+            "card",
+            (r"(?<!\d)\d{4}(?:[ -]?\d{4}){3}(?!\d)",),
+        ),
+        (
+            "cnic",
+            (r"(?<!\d)\d{5}[ -]?\d{7}[ -]?\d(?!\d)",),
+        ),
+        (
+            "email",
+            (r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",),
+        ),
+        (
+            "phone",
+            (
+                r"(?<![\d+])\+92[ -]?3\d{2}[ -]?\d{3}[ -]?\d{4}(?!\d)",
+                r"(?<!\d)03\d{2}[ -]?\d{3}[ -]?\d{4}(?!\d)",
+            ),
+        ),
+    )
+    return [
+        _R5LabelPIIMiddleware(
+            pii_type,
+            strategy="redact",
+            detector=_r5_detector(pii_type, detector_patterns),
+            apply_to_input=True,
+            apply_to_output=True,
+        )
+        for pii_type, detector_patterns in patterns
+    ]
+
+
 def build_agent(
     model: Any,
     store: Store,
@@ -240,6 +359,9 @@ def build_agent(
         system_prompt=_system_prompt(store),
         checkpointer=saver,
         middleware=[
+            # Middleware slot 1 is reserved for the input guard (Task 4).
+            # Middleware slot 2: G7 PII masking on model input and output.
+            *_pii_middleware(),
             _tool_error_middleware(log_path),
             _tool_logging_middleware(log_path),
         ],
