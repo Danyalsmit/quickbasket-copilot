@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langgraph.types import Command
 
 from copilot.agent import build_agent
 from copilot.config import get_model
@@ -22,15 +23,12 @@ def _message_text(message: BaseMessage) -> str:
     return str(message.content)
 
 
-def _run_chat_turn(agent: Any, text: str, thread_id: str) -> str:
-    """Run one chat turn, show tool steps as they finish, and return the reply."""
-    pending_calls: dict[str, tuple[str, dict[str, Any]]] = {}
-    reply = ""
-    updates = agent.stream(
-        {"messages": [HumanMessage(content=text)]},
-        config={"configurable": {"thread_id": thread_id}},
-        stream_mode="updates",
-    )
+def _consume_updates(
+    updates: Any,
+    pending_calls: dict[str, tuple[str, dict[str, Any]]],
+    reply: str,
+) -> str:
+    """Print tool steps from stream updates and return the latest reply text."""
     for update in updates:
         if not isinstance(update, dict):
             continue
@@ -62,6 +60,113 @@ def _run_chat_turn(agent: Any, text: str, thread_id: str) -> str:
     return reply
 
 
+def _known_refund_amount(
+    store: Store | None,
+    args: dict[str, Any],
+) -> int | None:
+    """Return the refund amount from the store rules when it is known."""
+    if store is None:
+        return None
+    order_id = args.get("order_id")
+    sku = args.get("sku")
+    reason = args.get("reason")
+    if not all(isinstance(value, str) for value in (order_id, sku, reason)):
+        return None
+    result = store.check_refund(order_id, sku, reason)
+    if not isinstance(result, dict) or not result.get("eligible"):
+        return None
+    amount = result.get("amount")
+    if isinstance(amount, int) and amount > 0:
+        return amount
+    return None
+
+
+def _ask_approval(
+    value: Any,
+    store: Store | None,
+) -> tuple[str, str]:
+    """Show one pending refund and collect a valid decision and staff reason."""
+    details = value if isinstance(value, dict) else {}
+    raw_args = details.get("args")
+    args = raw_args if isinstance(raw_args, dict) else {}
+    order_id = str(args.get("order_id", ""))
+    sku = str(args.get("sku", ""))
+    reason = str(args.get("reason", ""))
+    print("Refund approval needed")
+    print(f"Order ID: {order_id}")
+    print(f"SKU: {sku}")
+    print(f"Reason: {reason}")
+    amount = _known_refund_amount(store, args)
+    if amount is not None:
+        print(f"Amount: {amount}")
+
+    while True:
+        raw_decision = input("approve or reject> ")
+        decision = raw_decision.strip().lower()
+        if decision not in ("approve", "reject"):
+            print("Please type approve or reject.")
+            continue
+        raw_reason = input("Reason: ")
+        staff_reason = raw_reason.strip()
+        if not staff_reason:
+            print("A reason is required.")
+            continue
+        return decision, staff_reason
+
+
+def _resume_payload(decision: str, reason: str) -> dict[str, Any]:
+    """Build the per-call HITL decision payload for one staff answer."""
+    if decision == "approve":
+        return {"type": "approve", "reason": reason}
+    return {"type": "reject", "message": reason, "reason": reason}
+
+
+def _run_chat_turn(
+    agent: Any,
+    text: str,
+    thread_id: str,
+    store: Store | None = None,
+) -> str:
+    """Run one chat turn, handle approval pauses, and return the final reply."""
+    pending_calls: dict[str, tuple[str, dict[str, Any]]] = {}
+    reply = ""
+    config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
+    updates = agent.stream(
+        {"messages": [HumanMessage(content=text)]},
+        config=config,
+        stream_mode="updates",
+    )
+    reply = _consume_updates(updates, pending_calls, reply)
+
+    while True:
+        state = agent.get_state(config)
+        pending = list(getattr(state, "interrupts", ()) or ())
+        if not pending:
+            return reply
+        interrupt = pending[0]
+        decision, reason = _ask_approval(
+            getattr(interrupt, "value", None),
+            store,
+        )
+        config = {
+            "configurable": {
+                "thread_id": thread_id,
+                "approval_decision": decision,
+                "approval_reason": reason,
+            },
+        }
+        updates = agent.stream(
+            Command(
+                resume={
+                    interrupt.id: _resume_payload(decision, reason),
+                }
+            ),
+            config=config,
+            stream_mode="updates",
+        )
+        reply = _consume_updates(updates, pending_calls, reply)
+
+
 def _chat_loop(
     model: Any,
     store: Store,
@@ -87,7 +192,10 @@ def _chat_loop(
             print("(new chat)")
             continue
 
-        reply = _run_chat_turn(agent, raw_text, thread_id)
+        try:
+            reply = _run_chat_turn(agent, raw_text, thread_id, store)
+        except (EOFError, KeyboardInterrupt):
+            break
         print(f"copilot> {reply}")
 
 

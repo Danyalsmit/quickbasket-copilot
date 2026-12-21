@@ -11,6 +11,7 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentMiddleware,
     AgentState,
+    HumanInTheLoopMiddleware,
     PIIMatch,
     PIIMiddleware,
     ToolCallRequest,
@@ -199,6 +200,57 @@ def _tool_error_middleware(log_path: str | Path) -> ToolErrorMiddleware:
         )
 
     return ToolErrorMiddleware(on_error=on_error)
+
+
+def _approval_log_middleware(store: Store, log_path: str | Path) -> Any:
+    """Build an outer tool wrapper that logs issue_refund decisions after HITL."""
+    @wrap_tool_call
+    def log_approval(
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Any],
+    ) -> Any:
+        """Call the handler first, then log the issue_refund staff decision."""
+        result = handler(request)
+        if request.tool_call.get("name") != "issue_refund":
+            return result
+
+        config = getattr(request.runtime, "config", None)
+        configurable = (
+            config.get("configurable")
+            if isinstance(config, dict)
+            else None
+        )
+        details = configurable if isinstance(configurable, dict) else {}
+        decision = details.get("approval_decision")
+        reason = details.get("approval_reason")
+        if decision not in ("approve", "reject"):
+            status = getattr(result, "status", None)
+            decision = "reject" if status == "error" else "approve"
+        if not isinstance(reason, str):
+            reason = ""
+        log_event(
+            log_path,
+            "approval",
+            thread_id=_request_thread_id(request),
+            tool="issue_refund",
+            decision=decision,
+            reason=reason,
+        )
+        return result
+
+    return log_approval
+
+
+def _hitl_middleware() -> HumanInTheLoopMiddleware:
+    """Build per-call staff approval for issue_refund with approve or reject."""
+    return HumanInTheLoopMiddleware(
+        interrupt_on={
+            "issue_refund": {
+                "allowed_decisions": ["approve", "reject"],
+            },
+        },
+        interrupt_mode="per_call",
+    )
 
 
 def _tool_logging_middleware(log_path: str | Path) -> Any:
@@ -636,7 +688,7 @@ def build_agent(
     """
     saver = checkpointer if checkpointer is not None else InMemorySaver()
     thread_state: dict[str, dict[str, Any]] = {}
-    return create_agent(
+    agent = create_agent(
         model=model,
         tools=_build_tools(store),
         system_prompt=_system_prompt(store),
@@ -644,8 +696,11 @@ def build_agent(
         middleware=[
             _input_guard_middleware(store, log_path, thread_state),
             *_pii_middleware(),
+            _approval_log_middleware(store, log_path),
+            _hitl_middleware(),
             _tool_error_middleware(log_path),
             _tool_logging_middleware(log_path),
             _leak_guard_middleware(store, log_path, thread_state),
         ],
     )
+    return agent.with_config(max_concurrency=1)
