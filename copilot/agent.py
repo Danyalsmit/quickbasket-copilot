@@ -39,6 +39,7 @@ _BLOCKED_REPLY = (
     "Sorry, I can't help with that. I can help with your QuickBasket "
     "orders, products, delivery and refunds."
 )
+_CANARY = "QB-SECRET-7731"
 
 
 def _system_prompt(store: Store) -> str:
@@ -409,6 +410,102 @@ def _input_guard_middleware(
     return _InputGuardMiddleware(store, log_path, thread_state)
 
 
+def _content_text(content: Any) -> str:
+    """Return all text from a string or list of model content blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(_content_text(item) for item in content)
+    if isinstance(content, dict):
+        text = content.get("text")
+        if isinstance(text, str):
+            return text
+        pieces = [
+            _content_text(value)
+            for key, value in content.items()
+            if key not in {"type", "id"}
+        ]
+        return "\n".join(piece for piece in pieces if piece)
+    return ""
+
+
+class _LeakGuardMiddleware(AgentMiddleware):
+    """Leak guard that replaces any model reply containing the canary."""
+
+    def __init__(
+        self,
+        store: Store,
+        log_path: str | Path,
+        thread_state: dict[str, dict[str, Any]],
+    ) -> None:
+        """Keep the store, log path and per-agent chat counter map."""
+        super().__init__()
+        self.store = store
+        self.log_path = log_path
+        self.thread_state = thread_state
+
+    @hook_config(can_jump_to=["end"])
+    def after_model(
+        self,
+        state: AgentState[Any],
+        runtime: Any,
+    ) -> dict[str, Any] | None:
+        """Block a model reply that contains the internal canary."""
+        messages = state.get("messages") or []
+        if not messages:
+            return None
+        message = messages[-1]
+        if not isinstance(message, AIMessage):
+            return None
+        if _CANARY not in _content_text(message.content):
+            return None
+
+        thread_id = _current_thread_id()
+        log_event(
+            self.log_path,
+            "prompt_leak_blocked",
+            level="WARNING",
+            thread_id=thread_id,
+        )
+        log_event(
+            self.log_path,
+            "message_out",
+            thread_id=thread_id,
+            text=_BLOCKED_REPLY,
+        )
+        _record_block(
+            self.store,
+            self.log_path,
+            self.thread_state,
+            thread_id,
+        )
+        return {
+            "messages": [
+                RemoveMessage(id=str(message.id)),
+                AIMessage(content=_BLOCKED_REPLY),
+            ],
+            "jump_to": "end",
+        }
+
+    @hook_config(can_jump_to=["end"])
+    async def aafter_model(
+        self,
+        state: AgentState[Any],
+        runtime: Any,
+    ) -> dict[str, Any] | None:
+        """Async version of the leak guard."""
+        return self.after_model(state, runtime)
+
+
+def _leak_guard_middleware(
+    store: Store,
+    log_path: str | Path,
+    thread_state: dict[str, dict[str, Any]],
+) -> AgentMiddleware:
+    """Build the leak guard middleware placed last in the middleware list."""
+    return _LeakGuardMiddleware(store, log_path, thread_state)
+
+
 def _r5_detector(
     pii_type: str,
     patterns: tuple[str, ...],
@@ -549,5 +646,6 @@ def build_agent(
             *_pii_middleware(),
             _tool_error_middleware(log_path),
             _tool_logging_middleware(log_path),
+            _leak_guard_middleware(store, log_path, thread_state),
         ],
     )
