@@ -12,14 +12,22 @@ from langchain.agents.middleware import (
     AgentMiddleware,
     AgentState,
     HumanInTheLoopMiddleware,
+    ModelCallLimitMiddleware,
     PIIMatch,
     PIIMiddleware,
+    ToolCallLimitMiddleware,
     ToolCallRequest,
     ToolErrorMiddleware,
     hook_config,
     wrap_tool_call,
 )
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    RemoveMessage,
+    ToolMessage,
+)
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.config import get_config
@@ -41,6 +49,15 @@ _BLOCKED_REPLY = (
     "orders, products, delivery and refunds."
 )
 _CANARY = "QB-SECRET-7731"
+_MODEL_LIMIT_REPLY = (
+    "Sorry, this chat has reached its limit for this message. "
+    "Please start a new chat or try again."
+)
+_REFUND_LIMIT_REPLY = (
+    "Sorry, this chat has reached its refund limit. Please tell the customer "
+    "that this chat cannot make more refund requests and suggest starting a "
+    "new chat or contacting support for help. Do not call issue_refund again."
+)
 
 
 def _system_prompt(store: Store) -> str:
@@ -200,6 +217,128 @@ def _tool_error_middleware(log_path: str | Path) -> ToolErrorMiddleware:
         )
 
     return ToolErrorMiddleware(on_error=on_error)
+
+
+class _PoliteModelCallLimitMiddleware(ModelCallLimitMiddleware):
+    """Model call limit that shows a polite notice instead of built-in text."""
+
+    @hook_config(can_jump_to=["end"])
+    def before_model(
+        self,
+        state: Any,
+        runtime: Any,
+    ) -> dict[str, Any] | None:
+        """Stop before the ninth model call with the polite limit reply."""
+        result = super().before_model(state, runtime)
+        if not isinstance(result, dict):
+            return result
+        messages = result.get("messages")
+        if not isinstance(messages, list):
+            return result
+        polite_messages = [
+            AIMessage(content=_MODEL_LIMIT_REPLY)
+            if isinstance(message, AIMessage)
+            else message
+            for message in messages
+        ]
+        return {**result, "messages": polite_messages}
+
+    @hook_config(can_jump_to=["end"])
+    async def abefore_model(
+        self,
+        state: Any,
+        runtime: Any,
+    ) -> dict[str, Any] | None:
+        """Async version of the polite model call limit check."""
+        return self.before_model(state, runtime)
+
+
+def _model_call_limit_middleware() -> ModelCallLimitMiddleware:
+    """Build the per-run model call limit with a polite limit notice."""
+    return _PoliteModelCallLimitMiddleware(
+        run_limit=8,
+        exit_behavior="end",
+    )
+
+
+class _PoliteRefundLimitMiddleware(ToolCallLimitMiddleware):
+    """Refund call limit with per-chat request counting and polite notices."""
+
+    def __init__(
+        self,
+        thread_state: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """Set up the issue_refund limit and the per-chat request counter."""
+        super().__init__(
+            tool_name="issue_refund",
+            thread_limit=2,
+            exit_behavior="continue",
+        )
+        self._thread_state = thread_state if thread_state is not None else {}
+
+    def _count_requests(self, state: Any) -> None:
+        """Count every requested issue_refund call for the active chat."""
+        messages = state.get("messages") or []
+        last_ai = None
+        for message in reversed(messages):
+            if isinstance(message, AIMessage):
+                last_ai = message
+                break
+        if last_ai is None or not last_ai.tool_calls:
+            return
+        requested = sum(
+            1
+            for call in last_ai.tool_calls
+            if call.get("name") == "issue_refund"
+        )
+        if requested == 0:
+            return
+        entry = _thread_state_entry(self._thread_state, _current_thread_id())
+        entry["refund_requests"] = (
+            int(entry.get("refund_requests", 0)) + requested
+        )
+
+    def after_model(
+        self,
+        state: Any,
+        runtime: Any,
+    ) -> dict[str, Any] | None:
+        """Count requests, enforce the limit, and replace built-in notices."""
+        self._count_requests(state)
+        result = super().after_model(state, runtime)
+        if not isinstance(result, dict):
+            return result
+        messages = result.get("messages")
+        if not isinstance(messages, list):
+            return result
+        polite_messages = []
+        for message in messages:
+            if (
+                isinstance(message, ToolMessage)
+                and message.name == "issue_refund"
+                and message.status == "error"
+            ):
+                polite_messages.append(
+                    message.model_copy(update={"content": _REFUND_LIMIT_REPLY})
+                )
+            else:
+                polite_messages.append(message)
+        return {**result, "messages": polite_messages}
+
+    async def aafter_model(
+        self,
+        state: Any,
+        runtime: Any,
+    ) -> dict[str, Any] | None:
+        """Async version of the refund limit notice normalizer."""
+        return self.after_model(state, runtime)
+
+
+def _refund_limit_middleware(
+    thread_state: dict[str, dict[str, Any]] | None = None,
+) -> ToolCallLimitMiddleware:
+    """Build the per-thread issue_refund request limit with polite notices."""
+    return _PoliteRefundLimitMiddleware(thread_state)
 
 
 def _approval_log_middleware(store: Store, log_path: str | Path) -> Any:
@@ -696,6 +835,8 @@ def build_agent(
         middleware=[
             _input_guard_middleware(store, log_path, thread_state),
             *_pii_middleware(),
+            _model_call_limit_middleware(),
+            _refund_limit_middleware(thread_state),
             _approval_log_middleware(store, log_path),
             _hitl_middleware(),
             _tool_error_middleware(log_path),
