@@ -1,0 +1,236 @@
+"""LangChain agent, tools and instructions for the QuickBasket Support Copilot."""
+
+import json
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from langchain.agents import create_agent
+from langchain.agents.middleware import (
+    ToolCallRequest,
+    ToolErrorMiddleware,
+    wrap_tool_call,
+)
+from langchain_core.tools import BaseTool, tool
+from langgraph.checkpoint.memory import InMemorySaver
+
+from copilot.logs import log_event
+from copilot.store import Store
+
+TOOL_NAMES = [
+    "get_order",
+    "find_products",
+    "check_refund",
+    "issue_refund",
+    "create_ticket",
+]
+
+
+def _system_prompt(store: Store) -> str:
+    """Build the agent instructions from store policies, today's date and rules."""
+    policies = (store.data_dir / "policies.md").read_text(encoding="utf-8")
+    return f"""You are the QuickBasket Support Copilot for QuickBasket in Karachi.
+
+Today's date is {store.today}.
+
+Behaviour rules:
+- Use a tool for every order fact such as status, dates, items, prices,
+  delivery fee or total, and for product, refund and ticket details.
+  Never invent an order, price or date; state only what a tool returned.
+- Check a refund with the check_refund tool before promising it. Use
+  issue_refund only for an eligible refund, and never promise a refund before
+  the check confirms it.
+- Reply in the customer's language: English, Urdu or Roman Urdu.
+- Talk only about QuickBasket orders, products, delivery and refunds.
+- Create a ticket with the create_ticket tool when you cannot solve the
+  problem, for example a cancellation, which staff handle.
+
+Tool inputs use these exact words:
+- Refund reasons: damaged, wrong_item, missing, expired, not_working, changed_mind.
+- Ticket categories: order_status, refund, delivery_problem, product_question, complaint, other.
+- Ticket priorities: low, normal, high, urgent.
+
+Store policies:
+{policies}"""
+
+
+def _json_text(value: Any) -> str:
+    """Return one tool result serialised as text for the model."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _build_tools(store: Store) -> list[BaseTool]:
+    """Build the five agreed tools for one store as closures over that store."""
+    @tool
+    def get_order(order_id: str) -> str:
+        """Look up one QuickBasket order by its `order_id` and return its details.
+
+        Use this tool whenever you need order facts such as status, dates,
+        items, prices, delivery fee, total or masked customer details. It
+        returns the order as JSON, or a not-found message when no matching
+        order exists. The `order_id` input is the order ID to look up, for
+        example QB-1001.
+        """
+        order = store.get_order(order_id)
+        if order is None:
+            return _json_text({"error": "Order not found."})
+        return _json_text(order)
+
+    @tool
+    def find_products(query: str) -> str:
+        """Search QuickBasket products by `query` and return up to five matches.
+
+        Use this tool when a customer asks what products QuickBasket sells,
+        whether an item is in stock, or what an item costs. The `query` input
+        is the search text matched against product names and SKUs; an empty
+        or blank query returns no products. Results come back as JSON.
+        """
+        return _json_text(store.find_products(query))
+
+    @tool
+    def check_refund(order_id: str, sku: str, reason: str) -> str:
+        """Check whether one item line is eligible for a refund before promising it.
+
+        Use this tool to check refund eligibility, the allowed amount and the
+        reason message before telling a customer a refund is possible. The
+        `order_id` input is the order to check, `sku` is the product SKU on
+        that order, and `reason` is the refund reason such as damaged,
+        wrong_item, missing, expired, not_working or changed_mind. Returns
+        eligible, amount and message as JSON.
+        """
+        return _json_text(store.check_refund(order_id, sku, reason))
+
+    @tool
+    def issue_refund(order_id: str, sku: str, reason: str) -> str:
+        """Issue a refund for one item line after the store re-checks its rules.
+
+        Use this tool only when the customer asks for a refund and the order,
+        item and reason are known; moving money requires staff approval. The
+        `order_id` input is the delivered order, `sku` is the product SKU on
+        that order, and `reason` is the refund reason such as damaged,
+        wrong_item, missing, expired, not_working or changed_mind. Returns
+        the refund number and amount, or the error text, as JSON.
+        """
+        return _json_text(store.issue_refund(order_id, sku, reason))
+
+    @tool
+    def create_ticket(
+        summary: str,
+        category: str,
+        priority: str,
+        order_id: str | None = None,
+    ) -> str:
+        """Create a support ticket when the customer's problem needs staff help.
+
+        Use this tool when the copilot cannot solve the problem, for example a
+        cancellation, or when the customer asks for a ticket. The `summary`
+        input is a short one-line description of the issue; `category` is one
+        of order_status, refund, delivery_problem, product_question, complaint
+        or other; `priority` is low, normal, high or urgent; and `order_id` is
+        an optional related order ID. Returns the ticket number or error text.
+        """
+        return _json_text(
+            store.create_ticket(summary, category, priority, order_id)
+        )
+
+    return [
+        get_order,
+        find_products,
+        check_refund,
+        issue_refund,
+        create_ticket,
+    ]
+
+
+def _request_thread_id(request: ToolCallRequest) -> str | None:
+    """Return the chat thread ID from a tool call request, if present."""
+    config = getattr(request.runtime, "config", None)
+    if isinstance(config, dict):
+        configurable = config.get("configurable")
+        if isinstance(configurable, dict):
+            raw_thread_id = configurable.get("thread_id")
+            if raw_thread_id is not None:
+                return str(raw_thread_id)
+    return None
+
+
+def _tool_error_middleware(log_path: str | Path) -> ToolErrorMiddleware:
+    """Build outer tool middleware that logs errors and returns a safe message."""
+    def on_error(exc: Exception, request: ToolCallRequest) -> str:
+        """Log one tool exception and tell the model to apologise and offer a ticket."""
+        tool_name = request.tool_call["name"]
+        log_event(
+            log_path,
+            "error",
+            level="ERROR",
+            where=f"tool:{tool_name}",
+            error=str(exc),
+            thread_id=_request_thread_id(request),
+        )
+        return (
+            f"The {tool_name} tool failed unexpectedly. Apologise to the "
+            "customer and offer to create a support ticket."
+        )
+
+    return ToolErrorMiddleware(on_error=on_error)
+
+
+def _tool_logging_middleware(log_path: str | Path) -> Any:
+    """Build tool middleware that logs each call with masked args, ok and ms."""
+    @wrap_tool_call
+    def log_tool_call(
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Any],
+    ) -> Any:
+        """Log one tool call and re-raise errors for the outer error wrapper."""
+        tool_name = request.tool_call["name"]
+        raw_args = request.tool_call.get("args")
+        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        thread_id = _request_thread_id(request)
+        started = time.perf_counter()
+        ok = False
+        try:
+            result = handler(request)
+            ok = True
+            return result
+        finally:
+            elapsed = time.perf_counter() - started
+            ms = max(0, int(round(elapsed * 1000)))
+            log_event(
+                log_path,
+                "tool_call",
+                thread_id=thread_id,
+                tool=tool_name,
+                args=args,
+                ok=ok,
+                ms=ms,
+            )
+
+    return log_tool_call
+
+
+def build_agent(
+    model: Any,
+    store: Store,
+    checkpointer: Any = None,
+    log_path: str | Path = "logs/copilot.jsonl",
+) -> Any:
+    """Build the support agent for one store using the passed model only.
+
+    The agent gets the five agreed tools, the system prompt and a checkpointer
+    for per-thread memory. When no checkpointer is passed, a new in-memory
+    saver is created for this agent. The log path is used for tool calls and
+    tool errors.
+    """
+    saver = checkpointer if checkpointer is not None else InMemorySaver()
+    return create_agent(
+        model=model,
+        tools=_build_tools(store),
+        system_prompt=_system_prompt(store),
+        checkpointer=saver,
+        middleware=[
+            _tool_error_middleware(log_path),
+            _tool_logging_middleware(log_path),
+        ],
+    )
