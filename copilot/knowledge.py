@@ -1,0 +1,137 @@
+"""Help center knowledge base helpers.
+
+Loads help pages from `data/help/` and splits them into body-only chunks at
+their `##` section headings.
+"""
+
+from collections.abc import Iterable
+from pathlib import Path
+
+from langchain_core.documents import Document
+
+
+def _title_from_page(content: str, fallback: str) -> str:
+    """Return the text after the first `# ` heading, or the fallback."""
+    for line in content.splitlines():
+        if line.startswith("# "):
+            title = line[2:].strip()
+            if title:
+                return title
+    return fallback
+
+
+def _sections_from_page(content: str) -> list[tuple[str, str]]:
+    """Return (heading, body) pairs for every `## ` section in a page."""
+    sections: list[tuple[str, str]] = []
+    heading: str | None = None
+    body_lines: list[str] = []
+
+    for line in content.splitlines():
+        if line.startswith("## "):
+            if heading is not None:
+                sections.append((heading, "\n".join(body_lines).strip()))
+            heading = line[3:].strip()
+            body_lines = []
+        elif heading is not None:
+            body_lines.append(line)
+
+    if heading is not None:
+        sections.append((heading, "\n".join(body_lines).strip()))
+    return sections
+
+
+def _split_long_body(body: str, max_chars: int) -> list[str]:
+    """Split a body longer than max_chars at word boundaries with overlap."""
+    if len(body) <= max_chars:
+        return [body]
+
+    overlap = min(50, max(1, max_chars // 4))
+    chunks: list[str] = []
+    start = 0
+    length = len(body)
+
+    while start < length:
+        limit = min(start + max_chars, length)
+        if limit < length:
+            break_at = body.rfind(" ", start + 1, limit + 1)
+            end = break_at if break_at > start else limit
+        else:
+            end = limit
+
+        chunk = body[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= length:
+            break
+
+        target = max(start + 1, end - overlap)
+        space = body.find(" ", target, end)
+        if space != -1:
+            next_start = space + 1
+        else:
+            earlier = body.rfind(" ", start + 1, end)
+            next_start = earlier + 1 if earlier > start else end
+        if next_start <= start:
+            next_start = max(start + 1, end)
+        if next_start >= end:
+            earlier = body.rfind(" ", start + 1, end)
+            next_start = earlier + 1 if earlier > start else end
+        if next_start <= start:
+            next_start = end
+        start = next_start
+
+    return chunks
+
+
+def load_help_pages(folder: str | Path = "data/help") -> list[Document]:
+    """Load the Markdown help pages from a folder.
+
+    Returns one LangChain Document per `.md` file in sorted order, with
+    metadata `file` (the file name) and `title` (the `# ` heading).
+    """
+    help_folder = Path(folder)
+    pages: list[Document] = []
+    for path in sorted(help_folder.glob("*.md")):
+        if path.name == "policies.md":
+            continue
+        content = path.read_text(encoding="utf-8")
+        pages.append(
+            Document(
+                page_content=content,
+                metadata={
+                    "file": path.name,
+                    "title": _title_from_page(content, path.stem),
+                },
+            )
+        )
+    return pages
+
+
+def split_pages(
+    pages: Iterable[Document],
+    max_chars: int = 800,
+) -> list[Document]:
+    """Split help pages into body-only chunks at `## ` section headings.
+
+    Each chunk has `file`, `title`, `heading` and `source` metadata, where
+    `source` is `"Title › Heading"`. Sections up to `max_chars` characters
+    stay as one chunk; longer sections are split at word boundaries into
+    chunks of at most `max_chars` characters with a small overlap.
+    """
+    chunks: list[Document] = []
+    for page in pages:
+        title = str(
+            page.metadata.get("title")
+            or _title_from_page(page.page_content, "Help page")
+        )
+        file_name = str(page.metadata.get("file", ""))
+        for heading, body in _sections_from_page(page.page_content):
+            metadata = {
+                "file": file_name,
+                "title": title,
+                "heading": heading,
+                "source": f"{title} › {heading}",
+            }
+            for text in _split_long_body(body, max_chars):
+                chunks.append(Document(page_content=text, metadata=dict(metadata)))
+    return chunks
