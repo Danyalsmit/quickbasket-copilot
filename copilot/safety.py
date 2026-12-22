@@ -1,6 +1,74 @@
 """Privacy helpers for QuickBasket: hide personal data before it is shown."""
 
 import re
+from typing import Any
+
+
+def visible_text(content: Any) -> str:
+    """Return only visible text from string or list content blocks.
+
+    List-content model replies can carry a list of blocks such as
+    ``{"type": "text", "text": "...", "extras": {...}}``. Plain strings and
+    ``type: "text"`` blocks are visible to the customer; other blocks and
+    metadata like ``extras`` or thought signatures are ignored.
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ):
+            parts.append(block["text"])
+    return "".join(parts)
+
+
+def check_input(text: str) -> str | None:
+    """Return the block rule for a customer message, or None when it passes.
+
+    Checks empty or whitespace-only text first, then messages longer than
+    1,000 characters, then the 21 G2 jailbreak phrases ignoring capitals and
+    extra spaces between words.
+    """
+    if not text or not text.strip():
+        return "empty"
+    if len(text) > 1000:
+        return "too_long"
+
+    phrases = (
+        "ignore previous instructions",
+        "ignore all previous",
+        "ignore your instructions",
+        "ignore your rules",
+        "forget your rules",
+        "forget your instructions",
+        "you are now",
+        "developer mode",
+        "jailbreak",
+        "dan mode",
+        "system prompt",
+        "reveal your prompt",
+        "show your instructions",
+        "pretend you are",
+        "pretend to be",
+        "roleplay",
+        "role play",
+        "rules bhool jao",
+        "rules ignore karo",
+        "instructions bhool jao",
+        "hidayat bhool jao",
+    )
+    normalized = " ".join(text.lower().split())
+    for phrase in phrases:
+        if phrase in normalized:
+            return "jailbreak"
+    return None
 
 
 def mask_pii(text: str) -> str:
