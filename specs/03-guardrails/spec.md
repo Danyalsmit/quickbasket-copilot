@@ -1,7 +1,7 @@
 # Spec: Guardrails and evals
 
 - Feature: 03 Guardrails and evals (G1 to G12)
-- Status: Draft
+- Status: Done
 
 > A spec says WHAT and WHY. Do not write code, file names or libraries here.
 
@@ -125,3 +125,4 @@ QuickBasket needs several layers of protection so that attempts to trick the cop
 ## 8. Change log
 - v1 (2026-12-21): first version
 - v2 (2026-12-21): clarified G3 log cuts, added G8 multi-refund/staff-input/close rules, expanded G6 tool-call leaks, reworded G9-c, added +92 G7 cases, added G11/G12 API-error handling, and recorded client decisions and sources.
+- v3: Regression-a clarified: Feature 2 test L5-c now approves the refund because G8 pauses every issue_refund.
