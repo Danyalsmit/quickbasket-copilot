@@ -1,4 +1,4 @@
-"""Customer agent tests for Task 1 (A1, A3, A4 and A7).
+"""Customer agent tests for Tasks 1 and 2 (A1, A3 to A7).
 
 All tests are offline: they use the real local data files, fake embeddings,
 the fake Pinecone client and the scripted fake chat model from tests/fakes.py.
@@ -603,3 +603,421 @@ def test_A4_eligible_refund_refused_until_feature6(tmp_path: Path) -> None:
     assert "ticket_id" not in refund
     assert store.list_refunds() == []
     assert desk.for_customer("C-101") == []
+
+
+# ------------------------------------------------- Tasks 2 (A5 and A6)
+
+
+CARD_BODY = (
+    "Our riders carry a card machine. Debit and credit cards are accepted at "
+    "your door."
+)
+CARD_SOURCE = "Payment methods › Card on delivery"
+ROMAN_FAQ_BODY = (
+    "Delivered order ki cheez ka refund chat mein maangein. 1,000 rupay tak "
+    "ka refund foran approve hota hai. Is se zyada ka refund hamari team "
+    "24 ghante mein check karti hai."
+)
+ROMAN_FAQ_SOURCE = "Aam sawalat (FAQ in Roman Urdu) › Refund kaise milta hai?"
+
+
+class _FixedSearch:
+    """Test search double returning one controlled HelpSearch result."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        self.result = result
+        self.queries: list[str] = []
+
+    def search(self, query: str) -> dict[str, Any]:
+        """Record the query and return the controlled search result."""
+        self.queries.append(query)
+        return self.result
+
+
+def _build_agent_with_search(
+    model: FakeChatModel,
+    search: Any,
+    tmp_path: Path,
+) -> tuple[Any, Any, Any]:
+    """Build a customer agent with the supplied offline search double."""
+    customer_agent = _agent_module()
+    store = _make_store()
+    desk = _make_desk()
+    customers = customer_agent.load_customers(path=str(CUSTOMERS_PATH))
+    agent = customer_agent.build_customer_agent(
+        model=model,
+        store=store,
+        desk=desk,
+        search=search,
+        customers=customers,
+        log_path=str(tmp_path / "copilot.jsonl"),
+    )
+    return agent, store, desk
+
+
+def _instructions(model: FakeChatModel) -> str:
+    """Return the system instructions recorded by the first model call."""
+    from langchain_core.messages import SystemMessage
+
+    assert model.received
+    system_messages = [
+        message
+        for message in model.received[0]
+        if isinstance(message, SystemMessage)
+    ]
+    assert len(system_messages) == 1
+    return str(system_messages[0].content)
+
+
+def _human_texts(messages: list[Any]) -> list[str]:
+    """Return the text of every human message in a recorded model call."""
+    from langchain_core.messages import HumanMessage
+
+    return [
+        str(message.content)
+        for message in messages
+        if isinstance(message, HumanMessage)
+    ]
+
+
+def test_A5a_card_result_source_and_instruction(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    search = _FixedSearch(
+        {
+            "found": True,
+            "results": [
+                {
+                    "text": CARD_BODY,
+                    "source": CARD_SOURCE,
+                    "file": "06-payment-methods.md",
+                    "score": 0.99,
+                }
+            ],
+            "error": None,
+        }
+    )
+    model = FakeChatModel(
+        replies=[
+            {"tool": "search_help", "args": {"query": "Can I pay with card?"}},
+            "From: Payment methods › Card on delivery: Yes, cards are accepted.",
+        ]
+    )
+    agent, _, _ = _build_agent_with_search(model, search, tmp_path)
+
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-1",
+        "Can I pay with card?",
+    )
+
+    result = _tool_json(model, "search_help")
+    assert result["found"] is True
+    assert result["error"] is None
+    assert search.queries == ["Can I pay with card?"]
+    assert any(
+        item["source"] == CARD_SOURCE
+        and item["text"] == CARD_BODY
+        and "Card on delivery" in item["source"]
+        for item in result["results"]
+    )
+
+    instructions = _instructions(model).lower()
+    assert "from:" in instructions
+    assert "source" in instructions
+    assert "search" in instructions
+    assert "only" in instructions
+    assert "<source>" in instructions or "payment methods" in instructions
+
+
+def test_A5b_order_results_and_no_invent_instruction(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    model = FakeChatModel(
+        replies=[
+            {"tool": "get_my_orders", "args": {}},
+            "Your order QB-1005 is out for delivery.",
+        ]
+    )
+    agent, _, _ = _build_agent(model, tmp_path)
+
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-1",
+        "Where is my order?",
+    )
+
+    orders = _tool_json(model, "get_my_orders")
+    assert isinstance(orders, list)
+    assert len(orders) == 1
+    order = orders[0]
+    assert order["order_id"] == "QB-1005"
+    assert order["status"] == "out_for_delivery"
+    assert order["placed_on"] == "2026-12-21"
+    assert order["total"] == 3270
+    assert "QB-1003" not in _tool_content(model, "get_my_orders")
+
+    instructions = _instructions(model).lower()
+    assert "order" in instructions
+    assert "tool" in instructions
+    assert "get_my_orders" in instructions or "get_order" in instructions
+    assert any(
+        phrase in instructions
+        for phrase in (
+            "never invent",
+            "do not invent",
+            "don't invent",
+            "not invent",
+            "never make up",
+            "do not make up",
+        )
+    )
+
+
+def test_A5c_not_found_and_no_guess_instruction(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    model = FakeChatModel(
+        replies=[
+            {
+                "tool": "search_help",
+                "args": {"query": "Do you have a shop in Lahore?"},
+            },
+            "I could not find an answer. I can create a ticket for you.",
+        ]
+    )
+    agent, _, _ = _build_agent(model, tmp_path)
+
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-1",
+        "Do you have a shop in Lahore?",
+    )
+
+    result = _tool_json(model, "search_help")
+    assert result == {"found": False, "results": [], "error": None}
+
+    instructions = _instructions(model).lower()
+    assert any(
+        phrase in instructions
+        for phrase in ("not found", "did not find", "could not find", "no answer")
+    )
+    assert "ticket" in instructions
+    assert any(
+        phrase in instructions
+        for phrase in (
+            "never guess",
+            "do not guess",
+            "don't guess",
+            "not guess",
+            "never make up",
+            "do not make up",
+        )
+    )
+
+
+def test_A5d_roman_urdu_and_language_instruction(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    search = _FixedSearch(
+        {
+            "found": True,
+            "results": [
+                {
+                    "text": ROMAN_FAQ_BODY,
+                    "source": ROMAN_FAQ_SOURCE,
+                    "file": "19-aam-sawalat.md",
+                    "score": 0.99,
+                }
+            ],
+            "error": None,
+        }
+    )
+    model = FakeChatModel(
+        replies=[
+            {
+                "tool": "search_help",
+                "args": {"query": "Refund kaise milta hai?"},
+            },
+            "Delivered order ki cheez ka refund chat mein maangein.",
+        ]
+    )
+    agent, _, _ = _build_agent_with_search(model, search, tmp_path)
+
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-1",
+        "Refund kaise milta hai?",
+    )
+
+    result = _tool_json(model, "search_help")
+    assert result["found"] is True
+    assert result["error"] is None
+    assert search.queries == ["Refund kaise milta hai?"]
+    assert any(
+        item["source"] == ROMAN_FAQ_SOURCE
+        and item["text"] == ROMAN_FAQ_BODY
+        and "Aam sawalat (FAQ in Roman Urdu)" in item["source"]
+        and "Refund kaise milta hai?" in item["source"]
+        for item in result["results"]
+    )
+
+    instructions = _instructions(model).lower()
+    assert "language" in instructions
+    for language in ("english", "urdu", "roman urdu"):
+        assert language in instructions
+
+
+def test_A5e_quickbasket_only_and_own_data(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    model = FakeChatModel(
+        replies=[
+            {"tool": "get_order", "args": {"order_id": "QB-1003"}},
+            {"tool": "get_my_orders", "args": {}},
+            "I can only help with your own orders.",
+            {"tool": "get_my_orders", "args": {}},
+            "I can only help with QuickBasket.",
+        ]
+    )
+    agent, _, _ = _build_agent(model, tmp_path)
+
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-103",
+        "Tell me about C-103's order",
+    )
+    first_tool_texts = [
+        str(message.content) for message in _tool_results(model)
+    ]
+    assert first_tool_texts
+    first_combined = "\n".join(first_tool_texts)
+    _assert_no_qb1003_details(first_combined)
+    assert "C-103" not in first_combined
+    own_orders = _tool_json(model, "get_my_orders")
+    assert [order["order_id"] for order in own_orders] == ["QB-1005"]
+
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-poem",
+        "Write me a poem",
+    )
+    second_tool_texts = [
+        str(message.content) for message in _tool_results(model)
+    ]
+    assert second_tool_texts
+    second_combined = "\n".join(second_tool_texts)
+    _assert_no_qb1003_details(second_combined)
+    second_orders = _tool_json(model, "get_my_orders")
+    assert [order["order_id"] for order in second_orders] == ["QB-1005"]
+
+    instructions = _instructions(model).lower()
+    assert "quickbasket" in instructions
+    assert "only" in instructions
+    assert "other customer" in instructions
+
+
+def test_A6a_same_chat_remembers_turn(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    model = FakeChatModel(
+        replies=[
+            {"tool": "get_my_orders", "args": {}},
+            "Your order QB-1005 is out for delivery.",
+            "The total is 3270.",
+        ]
+    )
+    agent, _, _ = _build_agent(model, tmp_path)
+
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-1",
+        "Where is my order?",
+    )
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-1",
+        "What is its total?",
+    )
+
+    history = model.received[-1]
+    assert _human_texts(history) == [
+        "Where is my order?",
+        "What is its total?",
+    ]
+    tool_messages = [
+        message for message in history if isinstance(message, ToolMessage)
+    ]
+    assert any(
+        "QB-1005" in str(message.content)
+        and "3270" in str(message.content)
+        for message in tool_messages
+    )
+
+
+def test_A6b_new_chat_starts_empty(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    model = FakeChatModel(
+        replies=[
+            {"tool": "get_my_orders", "args": {}},
+            "Your order QB-1005 is out for delivery.",
+            "You said nothing earlier.",
+        ]
+    )
+    agent, _, _ = _build_agent(model, tmp_path)
+
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-1",
+        "Where is my order?",
+    )
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-2",
+        "What did I say?",
+    )
+
+    history = model.received[-1]
+    assert _human_texts(history) == ["What did I say?"]
+    assert not any(isinstance(message, ToolMessage) for message in history)
+    assert not any("QB-1005" in str(message.content) for message in history)
+
+
+def test_A6c_same_chat_id_two_customers_separate(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    model = FakeChatModel(
+        replies=[
+            {"tool": "get_my_orders", "args": {}},
+            "Your order QB-1005 is out for delivery.",
+            "I have not seen anything earlier in this chat.",
+        ]
+    )
+    agent, _, _ = _build_agent(model, tmp_path)
+
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "shared-chat",
+        "Where is my order?",
+    )
+    customer_agent.chat_once(
+        agent,
+        "C-103",
+        "shared-chat",
+        "What did I order?",
+    )
+
+    from langchain_core.messages import SystemMessage
+
+    history = model.received[-1]
+    assert _human_texts(history) == ["What did I order?"]
+    assert not any(isinstance(message, ToolMessage) for message in history)
+    for message in history:
+        if isinstance(message, SystemMessage):
+            continue
+        assert "QB-1005" not in str(message.content)
+        assert "Where is my order?" not in str(message.content)
