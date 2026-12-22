@@ -6,8 +6,11 @@ their `##` section headings.
 
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 from langchain_core.documents import Document
+from langchain_pinecone import PineconeVectorStore
+from pinecone import ServerlessSpec
 
 
 def _title_from_page(content: str, fallback: str) -> str:
@@ -135,3 +138,36 @@ def split_pages(
             for text in _split_long_body(body, max_chars):
                 chunks.append(Document(page_content=text, metadata=dict(metadata)))
     return chunks
+
+
+def build_index(
+    client: Any,
+    embeddings: Any,
+    collection: str = "quickbasket_help",
+    folder: str | Path = "data/help",
+) -> dict[str, int]:
+    """Rebuild a Pinecone help index and store all help chunks in it.
+
+    Measures the supplied embedding size, deletes the named index when it
+    exists, creates it again with that dimension and cosine similarity, and
+    stores every chunk through `PineconeVectorStore` with `async_req=False`.
+    Returns the number of pages and chunks stored.
+    """
+    pages = load_help_pages(folder)
+    chunks = split_pages(pages)
+    dimension = len(embeddings.embed_query("dimension probe"))
+
+    if client.has_index(collection):
+        client.delete_index(collection)
+
+    client.create_index(
+        name=collection,
+        dimension=dimension,
+        metric="cosine",
+        spec=ServerlessSpec(cloud="aws", region="us-east-1"),
+    )
+
+    index = client.Index(collection)
+    vector_store = PineconeVectorStore(index=index, embedding=embeddings)
+    vector_store.add_documents(chunks, async_req=False)
+    return {"pages": len(pages), "chunks": len(chunks)}
