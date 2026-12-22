@@ -171,3 +171,40 @@ def build_index(
     vector_store = PineconeVectorStore(index=index, embedding=embeddings)
     vector_store.add_documents(chunks, async_req=False)
     return {"pages": len(pages), "chunks": len(chunks)}
+
+
+class HelpSearch:
+    """Search the help center index with the supplied embeddings and cutoff."""
+
+    def __init__(
+        self,
+        client: Any,
+        embeddings: Any,
+        collection: str = "quickbasket_help",
+        min_score: float = 0.6,
+    ) -> None:
+        """Keep the supplied client, embeddings, index name and cutoff."""
+        self._client = client
+        self._embeddings = embeddings
+        self._collection = collection
+        self._min_score = float(min_score)
+
+    def search(self, query: str) -> dict[str, Any]:
+        """Embed the query and return up to three best scored help chunks."""
+        index = self._client.Index(self._collection)
+        vector_store = PineconeVectorStore(
+            index=index,
+            embedding=self._embeddings,
+        )
+        matches = vector_store.similarity_search_with_score(query, k=3)
+        results = [
+            {
+                "text": document.page_content,
+                "source": str(document.metadata.get("source", "")),
+                "file": str(document.metadata.get("file", "")),
+                "score": float(score),
+            }
+            for document, score in matches
+        ]
+        results.sort(key=lambda item: item["score"], reverse=True)
+        return {"found": True, "results": results[:3], "error": None}
