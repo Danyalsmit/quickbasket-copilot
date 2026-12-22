@@ -18,7 +18,7 @@ from copilot.config import (
     get_vector_client,
     store_today,
 )
-from tests.fakes import FakeChatModel, fake_embeddings, memory_vectorstore
+from tests.fakes import FakeChatModel, fake_embeddings, memory_qdrant
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -96,8 +96,8 @@ def test_P4_fake_embeddings_are_deterministic_and_64_dim() -> None:
     assert first != other
 
 
-def test_P4_memory_vectorstore_searches_offline() -> None:
-    store = memory_vectorstore()
+def test_P4_memory_qdrant_searches_offline() -> None:
+    store = memory_qdrant()
     store.add_texts(
         [
             "Refunds are paid within 7 days.",

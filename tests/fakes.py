@@ -14,7 +14,7 @@ Every list of messages the model receives is recorded in `received`.
 from typing import Any, Sequence
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
-from langchain_core.embeddings import DeterministicFakeEmbedding, Embeddings
+from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -129,11 +129,7 @@ def fake_embeddings() -> DeterministicFakeEmbedding:
     return DeterministicFakeEmbedding(size=64)
 
 
-def memory_vectorstore(
-    embeddings: Embeddings | None = None,
-) -> InMemoryVectorStore:
-    """Return an offline in-memory LangChain vector store for tests.
-
-    Uses `fake_embeddings()` when no embedding model is given.
-    """
-    return InMemoryVectorStore(embedding=embeddings or fake_embeddings())
+# Name kept from TECH-REQUIREMENTS-PHASE-2.md (P4); we use Pinecone, so this is an in-memory store.
+def memory_qdrant() -> InMemoryVectorStore:
+    """Return an offline in-memory LangChain vector store for tests."""
+    return InMemoryVectorStore(embedding=fake_embeddings())
