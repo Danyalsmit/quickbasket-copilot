@@ -190,7 +190,7 @@ class HelpSearch:
         self._min_score = float(min_score)
 
     def search(self, query: str) -> dict[str, Any]:
-        """Embed the query and return up to three best scored help chunks."""
+        """Embed the query and return up to three passing help chunks."""
         index = self._client.Index(self._collection)
         vector_store = PineconeVectorStore(
             index=index,
@@ -206,5 +206,10 @@ class HelpSearch:
             }
             for document, score in matches
         ]
-        results.sort(key=lambda item: item["score"], reverse=True)
-        return {"found": True, "results": results[:3], "error": None}
+        passing = [
+            result for result in results if result["score"] >= self._min_score
+        ]
+        passing.sort(key=lambda item: item["score"], reverse=True)
+        if not passing:
+            return {"found": False, "results": [], "error": None}
+        return {"found": True, "results": passing[:3], "error": None}
