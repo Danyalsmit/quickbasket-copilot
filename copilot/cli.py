@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,13 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langgraph.types import Command
 
 from copilot.agent import build_agent
-from copilot.config import get_model
+from copilot.config import (
+    _read_setting,
+    get_embeddings,
+    get_model,
+    get_vector_client,
+)
+from copilot.knowledge import build_index
 from copilot.logs import summarize_logs
 from copilot.safety import visible_text
 from copilot.store import Store
@@ -241,11 +248,54 @@ def _print_last(path: str | Path, n: int) -> None:
         print(" ".join(parts))
 
 
+def _wait_for_index_ready(
+    client: Any,
+    index_name: str,
+    expected_chunks: int,
+) -> bool:
+    """Poll index stats with short bounded retries until vectors are ready."""
+    attempts = 10
+    delay_seconds = 0.5
+    for attempt in range(attempts):
+        try:
+            stats = client.Index(index_name).describe_index_stats()
+        except Exception:
+            stats = {}
+        if isinstance(stats, dict):
+            vector_count = int(stats.get("total_vector_count") or 0)
+        else:
+            vector_count = int(getattr(stats, "total_vector_count", 0) or 0)
+        if vector_count >= expected_chunks:
+            return True
+        if attempt + 1 < attempts:
+            time.sleep(delay_seconds)
+    return False
+
+
+def _run_rebuild_index() -> None:
+    """Rebuild the configured Pinecone help index and print the counts."""
+    index_name = _read_setting("PINECONE_INDEX_NAME")
+    embeddings = get_embeddings()
+    client = get_vector_client()
+    counts = build_index(client, embeddings, collection=index_name)
+    if not _wait_for_index_ready(client, index_name, counts["chunks"]):
+        print(
+            "The help index is still becoming ready. "
+            "Wait a few seconds and retry search."
+        )
+    print(f"Pages: {counts['pages']}")
+    print(f"Chunks: {counts['chunks']}")
+
+
 def main(argv: list[str] | None = None) -> None:
     """Run the QuickBasket command line interface."""
     parser = argparse.ArgumentParser(prog="python -m copilot.cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("chat", help="Start the support chat.")
+    subparsers.add_parser(
+        "rebuild-index",
+        help="Rebuild the Pinecone help center index.",
+    )
     logs_parser = subparsers.add_parser("logs", help="Show log counts or lines.")
     logs_parser.add_argument(
         "--last",
@@ -260,6 +310,8 @@ def main(argv: list[str] | None = None) -> None:
         model = get_model()
         store = Store()
         _chat_loop(model, store)
+    elif args.command == "rebuild-index":
+        _run_rebuild_index()
     elif args.command == "logs":
         if args.last is None:
             _print_summary("logs/copilot.jsonl")
