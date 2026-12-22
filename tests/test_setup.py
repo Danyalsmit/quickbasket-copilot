@@ -2,13 +2,23 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
+import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import tool
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from pinecone import Pinecone
 
-from copilot.config import get_model, store_today
-from tests.fakes import FakeChatModel
+from copilot.config import (
+    _check_pinecone_index,
+    get_embeddings,
+    get_model,
+    get_vector_client,
+    store_today,
+)
+from tests.fakes import FakeChatModel, fake_embeddings, memory_vectorstore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,3 +83,101 @@ def test_S7_settings_are_read_from_environment(monkeypatch) -> None:
     monkeypatch.setenv("REQUESTS_PER_MINUTE", "6")
     model = get_model()
     assert isinstance(model, BaseChatModel)
+
+
+def test_P4_fake_embeddings_are_deterministic_and_64_dim() -> None:
+    embeddings = fake_embeddings()
+    first = embeddings.embed_query("refund policy")
+    again = embeddings.embed_query("refund policy")
+    other = embeddings.embed_query("delivery areas")
+
+    assert len(first) == 64
+    assert first == again
+    assert first != other
+
+
+def test_P4_memory_vectorstore_searches_offline() -> None:
+    store = memory_vectorstore()
+    store.add_texts(
+        [
+            "Refunds are paid within 7 days.",
+            "Delivery is free over Rs 1500.",
+        ]
+    )
+
+    results = store.similarity_search("Refunds are paid within 7 days.", k=1)
+
+    assert results[0].page_content == "Refunds are paid within 7 days."
+
+
+def test_P3_get_embeddings_reads_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key-not-real")
+    monkeypatch.setenv("EMBEDDING_MODEL", "gemini-embedding-001")
+    monkeypatch.setenv("EMBEDDING_DIM", "768")
+
+    embeddings = get_embeddings()
+
+    assert isinstance(embeddings, GoogleGenerativeAIEmbeddings)
+    assert embeddings.output_dimensionality == 768
+    assert "gemini-embedding-001" in str(embeddings.model)
+    assert embeddings.task_type is None
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "")
+    with pytest.raises(SystemExit) as exc:
+        get_embeddings()
+    assert "GOOGLE_API_KEY" in str(exc.value)
+
+
+def test_P3_get_vector_client_reads_pinecone_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PINECONE_API_KEY", "test-key-not-real")
+
+    client = get_vector_client()
+
+    assert isinstance(client, Pinecone)
+
+    monkeypatch.setenv("PINECONE_API_KEY", "")
+    with pytest.raises(SystemExit) as exc:
+        get_vector_client()
+    assert "PINECONE_API_KEY" in str(exc.value)
+
+
+class _FakePineconeClient:
+    """Minimal Pinecone client stand-in for offline index checks."""
+
+    def __init__(self, dimension: int | None) -> None:
+        self._dimension = dimension
+
+    def has_index(self, index_name: str) -> bool:
+        return True
+
+    def describe_index(self, index_name: str) -> dict[str, Any]:
+        return {"name": index_name, "dimension": self._dimension}
+
+
+def test_P3_rag_check_fails_on_dimension_mismatch() -> None:
+    _check_pinecone_index(_FakePineconeClient(768), "help-index", 768)
+
+    with pytest.raises(SystemExit) as exc:
+        _check_pinecone_index(_FakePineconeClient(384), "help-index", 768)
+
+    assert "does not match EMBEDDING_DIM 768" in str(exc.value)
+
+
+def test_P6_env_example_has_phase2_settings_without_values() -> None:
+    lines = (REPO_ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+
+    for expected in [
+        "EMBEDDING_MODEL=gemini-embedding-001",
+        "EMBEDDING_DIM=768",
+        "PINECONE_API_KEY=",
+        "PINECONE_INDEX_NAME=",
+        "MIN_SCORE=0.6",
+        "DB_PATH=db/quickbasket.db",
+        "FRONTEND_ORIGIN=http://localhost:3000",
+        "MAX_MESSAGES_PER_10_MIN=20",
+    ]:
+        assert expected in lines

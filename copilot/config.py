@@ -5,14 +5,20 @@ This is the only module that creates a chat model.
 """
 
 import os
+import sys
+from typing import Any
 
 from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 from langchain_core.rate_limiters import InMemoryRateLimiter
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from pinecone import Pinecone
 
 DEFAULT_STORE_TODAY = "2026-12-21"
 DEFAULT_REQUESTS_PER_MINUTE = 6.0
+DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
+DEFAULT_EMBEDDING_DIM = 768
 
 
 def _read_setting(name: str, default: str | None = None) -> str:
@@ -81,7 +87,95 @@ def get_model() -> BaseChatModel:
     )
 
 
+def _embedding_dim() -> int:
+    """Return EMBEDDING_DIM from the settings as a positive integer."""
+    raw_dim = _read_setting("EMBEDDING_DIM", str(DEFAULT_EMBEDDING_DIM))
+    try:
+        dim = int(raw_dim)
+    except ValueError:
+        raise SystemExit(
+            f"EMBEDDING_DIM must be a whole number, got {raw_dim!r}."
+        ) from None
+    if dim <= 0:
+        raise SystemExit(
+            f"EMBEDDING_DIM must be greater than 0, got {raw_dim!r}."
+        )
+    return dim
+
+
+def get_embeddings() -> GoogleGenerativeAIEmbeddings:
+    """Build the embedding model named in EMBEDDING_MODEL.
+
+    Uses EMBEDDING_DIM as the output size (defaults follow the Phase 2
+    settings table). Does not set task_type: LangChain already marks
+    documents and questions correctly. Stops with a clear message if
+    GOOGLE_API_KEY is missing or EMBEDDING_DIM is invalid.
+    """
+    load_dotenv()
+    api_key = _read_setting("GOOGLE_API_KEY")
+    model_name = _read_setting("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+    dim = _embedding_dim()
+    return GoogleGenerativeAIEmbeddings(
+        model=model_name,
+        api_key=api_key,
+        output_dimensionality=dim,
+    )
+
+
+def get_vector_client() -> Pinecone:
+    """Build the Pinecone client using PINECONE_API_KEY.
+
+    Stops with a clear message if PINECONE_API_KEY is missing.
+    """
+    load_dotenv()
+    api_key = _read_setting("PINECONE_API_KEY")
+    return Pinecone(api_key=api_key)
+
+
+def _check_pinecone_index(
+    client: Any, index_name: str, expected_dim: int
+) -> None:
+    """Check that the Pinecone index exists and has the expected dimension."""
+    if not client.has_index(index_name):
+        raise SystemExit(
+            f"Pinecone index {index_name!r} does not exist. "
+            "Create it with the EMBEDDING_DIM dimension first."
+        )
+    desc = client.describe_index(index_name)
+    if hasattr(desc, "to_dict"):
+        desc = desc.to_dict()
+    actual_dim = desc.get("dimension") if isinstance(desc, dict) else getattr(desc, "dimension", None)
+    if actual_dim is None or int(actual_dim) != expected_dim:
+        raise SystemExit(
+            f"Pinecone index {index_name!r} dimension {actual_dim} "
+            f"does not match EMBEDDING_DIM {expected_dim}."
+        )
+
+
+def _run_rag_check() -> None:
+    """Check the embedding model and the Pinecone index."""
+    load_dotenv()
+    expected_dim = _embedding_dim()
+    embeddings = get_embeddings()
+    vector = embeddings.embed_query("QuickBasket delivery areas")
+    print(len(vector))
+    if len(vector) != expected_dim:
+        raise SystemExit(
+            f"Embedding length {len(vector)} does not match "
+            f"EMBEDDING_DIM {expected_dim}."
+        )
+    client = get_vector_client()
+    index_name = _read_setting("PINECONE_INDEX_NAME")
+    _check_pinecone_index(client, index_name, expected_dim)
+    print("Pinecone OK")
+
+
 if __name__ == "__main__":
-    model = get_model()
-    reply = model.invoke("Say hello to the QuickBasket support team in one short sentence.")
-    print(reply.text)
+    if len(sys.argv) > 1 and sys.argv[1] == "rag":
+        _run_rag_check()
+    else:
+        model = get_model()
+        reply = model.invoke(
+            "Say hello to the QuickBasket support team in one short sentence."
+        )
+        print(reply.text)
