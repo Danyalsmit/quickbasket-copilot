@@ -33,9 +33,10 @@ def log_event(
     """Append one masked JSON log line and return the written dict.
 
     Makes the file's folder when it is missing. Personal data is masked at
-    every depth; every text is cut to 500 characters, except the text of a
-    `guardrail_blocked` event, which is cut to 200. For `message_in`, `chars`
-    is the length of the customer text as received, before masking or cutting.
+    every depth except `thread_id`, which is never masked; every text is cut
+    to 500 characters, except the text of a `guardrail_blocked` event, which
+    is cut to 200. For `message_in`, `chars` is the length of the customer
+    text as received, before masking or cutting.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,7 +53,9 @@ def log_event(
     if "thread_id" in details:
         thread_id = details.pop("thread_id")
         if thread_id is not None:
-            line["thread_id"] = _clean_value(thread_id, 500)
+            line["thread_id"] = (
+                thread_id if isinstance(thread_id, str) else str(thread_id)
+            )
 
     for key, value in details.items():
         limit = 200 if event == "guardrail_blocked" and key == "text" else 500

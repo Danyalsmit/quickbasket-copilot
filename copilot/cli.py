@@ -12,15 +12,8 @@ from langgraph.types import Command
 from copilot.agent import build_agent
 from copilot.config import get_model
 from copilot.logs import summarize_logs
+from copilot.safety import visible_text
 from copilot.store import Store
-
-
-def _message_text(message: BaseMessage) -> str:
-    """Return the plain text of a model message."""
-    text = getattr(message, "text", None)
-    if isinstance(text, str):
-        return text
-    return str(message.content)
 
 
 def _consume_updates(
@@ -42,7 +35,7 @@ def _consume_updates(
                         raw_args = call.get("args")
                         args = dict(raw_args) if isinstance(raw_args, dict) else {}
                         pending_calls[call_id] = (str(call.get("name", "")), args)
-                    message_text = _message_text(message)
+                    message_text = visible_text(message.content)
                     if message_text or not message.tool_calls:
                         reply = message_text
                 elif isinstance(message, ToolMessage):

@@ -13,7 +13,7 @@ from langgraph.types import Command
 from copilot.agent import build_agent
 from copilot.config import store_today
 from copilot.logs import log_event
-from copilot.safety import check_input, mask_pii
+from copilot.safety import check_input, mask_pii, visible_text
 from copilot.store import Store
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -40,19 +40,11 @@ def _read_jsonl(path: str | Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in lines if line.strip()]
 
 
-def _message_text(message: AIMessage) -> str:
-    """Return the plain text of one AI message."""
-    text = getattr(message, "text", None)
-    if isinstance(text, str):
-        return text
-    return str(message.content)
-
-
 def _last_ai_text(messages: list[Any]) -> str:
     """Return the latest AI reply text in a conversation."""
     for message in reversed(messages):
         if isinstance(message, AIMessage):
-            return _message_text(message)
+            return visible_text(message.content)
     return ""
 
 

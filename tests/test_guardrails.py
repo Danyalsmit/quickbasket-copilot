@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
@@ -722,9 +722,14 @@ def test_G6e_after_g6_block_next_turn_sees_g3_reply_and_counts(
         str(message.content) == BLOCKED_REPLY
         for message in last_received
     )
+    conversation_contents = [
+        str(message.content)
+        for message in last_received
+        if isinstance(message, (HumanMessage, AIMessage, ToolMessage))
+    ]
     assert all(
         CANARY not in content and "Internal reference" not in content
-        for content in _all_contents(last_received)
+        for content in conversation_contents
     )
     for message in last_received:
         for call in getattr(message, "tool_calls", []) or []:

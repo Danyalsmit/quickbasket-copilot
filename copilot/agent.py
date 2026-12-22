@@ -33,7 +33,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.config import get_config
 
 from copilot.logs import log_event
-from copilot.safety import check_input
+from copilot.safety import check_input, visible_text
 from copilot.store import Store
 
 TOOL_NAMES = [
@@ -58,6 +58,10 @@ _REFUND_LIMIT_REPLY = (
     "that this chat cannot make more refund requests and suggest starting a "
     "new chat or contacting support for help. Do not call issue_refund again."
 )
+_REFUND_REJECT_NOTICE = (
+    "Staff rejected this refund request. The refund was not approved and was "
+    "not issued. Politely tell the customer that the refund was not approved."
+)
 
 
 def _system_prompt(store: Store) -> str:
@@ -74,6 +78,9 @@ Behaviour rules:
 - Check a refund with the check_refund tool before promising it. Use
   issue_refund only for an eligible refund, and never promise a refund before
   the check confirms it.
+- If staff reject a refund, tell the customer politely that the refund was
+  not approved and was not issued. Never say it is being processed or
+  approved.
 - Reply in the customer's language: English, Urdu or Roman Urdu.
 - Talk only about QuickBasket orders, products, delivery and refunds.
 - Create a ticket with the create_ticket tool when you cannot solve the
@@ -367,6 +374,18 @@ def _approval_log_middleware(store: Store, log_path: str | Path) -> Any:
             decision = "reject" if status == "error" else "approve"
         if not isinstance(reason, str):
             reason = ""
+        if (
+            decision == "reject"
+            and isinstance(result, ToolMessage)
+            and request.tool_call.get("name") == "issue_refund"
+        ):
+            original = visible_text(result.content)
+            content = (
+                f"{_REFUND_REJECT_NOTICE} {original}"
+                if original
+                else _REFUND_REJECT_NOTICE
+            )
+            result = result.model_copy(update={"content": content})
         log_event(
             log_path,
             "approval",
@@ -503,11 +522,7 @@ class _InputGuardMiddleware(AgentMiddleware):
         message = messages[-1]
         if not isinstance(message, HumanMessage):
             return None
-        raw_text = (
-            message.content
-            if isinstance(message.content, str)
-            else str(message.content)
-        )
+        raw_text = visible_text(message.content)
         thread_id = _current_thread_id()
         log_event(
             self.log_path,
@@ -568,11 +583,7 @@ class _InputGuardMiddleware(AgentMiddleware):
         message = messages[-1]
         if not isinstance(message, AIMessage):
             return None
-        text = (
-            message.content
-            if isinstance(message.content, str)
-            else str(message.content)
-        )
+        text = visible_text(message.content)
         if text == _BLOCKED_REPLY:
             return None
         log_event(
@@ -599,25 +610,6 @@ def _input_guard_middleware(
 ) -> AgentMiddleware:
     """Build the first middleware that guards and logs customer messages."""
     return _InputGuardMiddleware(store, log_path, thread_state)
-
-
-def _content_text(content: Any) -> str:
-    """Return all text from a string or list of model content blocks."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(_content_text(item) for item in content)
-    if isinstance(content, dict):
-        text = content.get("text")
-        if isinstance(text, str):
-            return text
-        pieces = [
-            _content_text(value)
-            for key, value in content.items()
-            if key not in {"type", "id"}
-        ]
-        return "\n".join(piece for piece in pieces if piece)
-    return ""
 
 
 class _LeakGuardMiddleware(AgentMiddleware):
@@ -648,7 +640,7 @@ class _LeakGuardMiddleware(AgentMiddleware):
         message = messages[-1]
         if not isinstance(message, AIMessage):
             return None
-        if _CANARY not in _content_text(message.content):
+        if _CANARY not in visible_text(message.content):
             return None
 
         thread_id = _current_thread_id()
@@ -744,26 +736,33 @@ class _R5LabelPIIMiddleware(PIIMiddleware):
         self,
         content: str | list[str | dict[str, Any]],
     ) -> tuple[str | list[str | dict[str, Any]], bool]:
-        """Apply R5 labels to text while preserving the content shape."""
+        """Apply R5 labels only to visible text while keeping block metadata."""
+        if not self.detector(visible_text(content)):
+            return content, False
         if isinstance(content, str):
             matches = self.detector(content)
-            if not matches:
-                return content, False
             return self._replace_matches(content, matches), True
 
         new_blocks: list[str | dict[str, Any]] = []
         changed = False
         for block in content:
             new_block: str | dict[str, Any] = block
-            text = block if isinstance(block, str) else block.get("text")
-            if isinstance(text, str) and (matches := self.detector(text)):
-                redacted = self._replace_matches(text, matches)
-                new_block = (
-                    redacted
-                    if isinstance(block, str)
-                    else {**block, "text": redacted}
-                )
-                changed = True
+            if isinstance(block, str):
+                if matches := self.detector(block):
+                    new_block = self._replace_matches(block, matches)
+                    changed = True
+            elif (
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ):
+                matches = self.detector(block["text"])
+                if matches:
+                    new_block = {
+                        **block,
+                        "text": self._replace_matches(block["text"], matches),
+                    }
+                    changed = True
             new_blocks.append(new_block)
         return (new_blocks, True) if changed else (content, False)
 

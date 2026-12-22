@@ -1196,6 +1196,8 @@ def test_L5b_tool_call_error_ok_false(
 
 
 def test_L5c_refusal_is_ok_true(tmp_path: Path) -> None:
+    from langgraph.types import Command
+
     store = _make_store()
     path = tmp_path / "copilot.jsonl"
     model = FakeChatModel(
@@ -1213,7 +1215,29 @@ def test_L5c_refusal_is_ok_true(tmp_path: Path) -> None:
     )
     agent = _build_agent(model, store, path)
 
-    _invoke(agent, "Please refund QB-1005 F-101 damaged")
+    pending = agent.invoke(
+        {"messages": [HumanMessage(content="Please refund QB-1005 F-101 damaged")]},
+        config={"configurable": {"thread_id": "chat-1"}},
+    )
+    interrupt = pending["__interrupt__"][0]
+    reason = "Staff approved to check store refusal"
+    agent.invoke(
+        Command(
+            resume={
+                interrupt.id: {
+                    "type": "approve",
+                    "reason": reason,
+                }
+            }
+        ),
+        config={
+            "configurable": {
+                "thread_id": "chat-1",
+                "approval_decision": "approve",
+                "approval_reason": reason,
+            }
+        },
+    )
 
     tool_lines = [
         line

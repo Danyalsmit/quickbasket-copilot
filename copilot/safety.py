@@ -1,6 +1,32 @@
 """Privacy helpers for QuickBasket: hide personal data before it is shown."""
 
 import re
+from typing import Any
+
+
+def visible_text(content: Any) -> str:
+    """Return only visible text from string or list content blocks.
+
+    List-content model replies can carry a list of blocks such as
+    ``{"type": "text", "text": "...", "extras": {...}}``. Plain strings and
+    ``type: "text"`` blocks are visible to the customer; other blocks and
+    metadata like ``extras`` or thought signatures are ignored.
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ):
+            parts.append(block["text"])
+    return "".join(parts)
 
 
 def check_input(text: str) -> str | None:
