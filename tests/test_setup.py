@@ -2,13 +2,14 @@
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
+from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_pinecone import PineconeVectorStore
 from pinecone import Pinecone
 
 from copilot.config import (
@@ -97,17 +98,32 @@ def test_P4_fake_embeddings_are_deterministic_and_64_dim() -> None:
 
 
 def test_P4_memory_qdrant_searches_offline() -> None:
-    store = memory_qdrant()
-    store.add_texts(
+    client = memory_qdrant()
+    client.create_index(name="test-help", dimension=64, metric="cosine", spec=None)
+    store = PineconeVectorStore(
+        index=client.Index("test-help"),
+        embedding=fake_embeddings(),
+    )
+    store.add_documents(
         [
-            "Refunds are paid within 7 days.",
-            "Delivery is free over Rs 1500.",
-        ]
+            Document(
+                page_content="Refunds are paid within 7 days.",
+                metadata={"source": "Refund policy › How refunds are paid"},
+            ),
+            Document(
+                page_content="Delivery is free over Rs 5000.",
+                metadata={"source": "Delivery times and fees › Delivery fee"},
+            ),
+        ],
+        ids=["refund", "delivery"],
+        async_req=False,
     )
 
-    results = store.similarity_search("Refunds are paid within 7 days.", k=1)
+    results = store.similarity_search_with_score("Refunds are paid within 7 days.", k=1)
 
-    assert results[0].page_content == "Refunds are paid within 7 days."
+    assert results[0][0].page_content == "Refunds are paid within 7 days."
+    assert results[0][1] > 0.99
+    assert len(client.Index("test-help").vectors) == 2
 
 
 def test_P3_get_embeddings_reads_settings(
@@ -145,24 +161,15 @@ def test_P3_get_vector_client_reads_pinecone_key(
     assert "PINECONE_API_KEY" in str(exc.value)
 
 
-class _FakePineconeClient:
-    """Minimal Pinecone client stand-in for offline index checks."""
-
-    def __init__(self, dimension: int | None) -> None:
-        self._dimension = dimension
-
-    def has_index(self, index_name: str) -> bool:
-        return True
-
-    def describe_index(self, index_name: str) -> dict[str, Any]:
-        return {"name": index_name, "dimension": self._dimension}
-
-
 def test_P3_rag_check_fails_on_dimension_mismatch() -> None:
-    _check_pinecone_index(_FakePineconeClient(768), "help-index", 768)
+    passing = memory_qdrant()
+    passing.create_index(name="help-index", dimension=768, metric="cosine", spec=None)
+    _check_pinecone_index(passing, "help-index", 768)
 
+    failing = memory_qdrant()
+    failing.create_index(name="help-index", dimension=384, metric="cosine", spec=None)
     with pytest.raises(SystemExit) as exc:
-        _check_pinecone_index(_FakePineconeClient(384), "help-index", 768)
+        _check_pinecone_index(failing, "help-index", 768)
 
     assert "does not match EMBEDDING_DIM 768" in str(exc.value)
 
