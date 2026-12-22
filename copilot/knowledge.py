@@ -173,6 +173,15 @@ def build_index(
     return {"pages": len(pages), "chunks": len(chunks)}
 
 
+def _unavailable_search_result() -> dict[str, Any]:
+    """Return the safe not-found shape when help search cannot run."""
+    return {
+        "found": False,
+        "results": [],
+        "error": "Help center search is unavailable.",
+    }
+
+
 class HelpSearch:
     """Search the help center index with the supplied embeddings and cutoff."""
 
@@ -191,25 +200,30 @@ class HelpSearch:
 
     def search(self, query: str) -> dict[str, Any]:
         """Embed the query and return up to three passing help chunks."""
-        index = self._client.Index(self._collection)
-        vector_store = PineconeVectorStore(
-            index=index,
-            embedding=self._embeddings,
-        )
-        matches = vector_store.similarity_search_with_score(query, k=3)
-        results = [
-            {
-                "text": document.page_content,
-                "source": str(document.metadata.get("source", "")),
-                "file": str(document.metadata.get("file", "")),
-                "score": float(score),
-            }
-            for document, score in matches
-        ]
-        passing = [
-            result for result in results if result["score"] >= self._min_score
-        ]
-        passing.sort(key=lambda item: item["score"], reverse=True)
-        if not passing:
-            return {"found": False, "results": [], "error": None}
-        return {"found": True, "results": passing[:3], "error": None}
+        try:
+            if not self._client.has_index(self._collection):
+                return _unavailable_search_result()
+            index = self._client.Index(self._collection)
+            vector_store = PineconeVectorStore(
+                index=index,
+                embedding=self._embeddings,
+            )
+            matches = vector_store.similarity_search_with_score(query, k=3)
+            results = [
+                {
+                    "text": document.page_content,
+                    "source": str(document.metadata.get("source", "")),
+                    "file": str(document.metadata.get("file", "")),
+                    "score": float(score),
+                }
+                for document, score in matches
+            ]
+            passing = [
+                result for result in results if result["score"] >= self._min_score
+            ]
+            passing.sort(key=lambda item: item["score"], reverse=True)
+            if not passing:
+                return {"found": False, "results": [], "error": None}
+            return {"found": True, "results": passing[:3], "error": None}
+        except Exception:
+            return _unavailable_search_result()
