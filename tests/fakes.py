@@ -14,9 +14,11 @@ Every list of messages the model receives is recorded in `received`.
 from typing import Any, Sequence
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.vectorstores import InMemoryVectorStore
 from pydantic import Field
 
 
@@ -116,3 +118,18 @@ class FakeChatModel(BaseChatModel):
 
     def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
         return _StructuredFakeRunnable(self, schema)
+
+
+def fake_embeddings() -> DeterministicFakeEmbedding:
+    """Return LangChain's offline 64-number fake embedding model.
+
+    The same text always gets the same numbers, and different texts get
+    different numbers.
+    """
+    return DeterministicFakeEmbedding(size=64)
+
+
+# Name kept from TECH-REQUIREMENTS-PHASE-2.md (P4); we use Pinecone, so this is an in-memory store.
+def memory_qdrant() -> InMemoryVectorStore:
+    """Return an offline in-memory LangChain vector store for tests."""
+    return InMemoryVectorStore(embedding=fake_embeddings())
