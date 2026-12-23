@@ -17,6 +17,11 @@ from tests.fakes import FakeChatModel, fake_embeddings, memory_qdrant
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 HELP_DIR = DATA_DIR / "help"
 CUSTOMERS_PATH = DATA_DIR / "customers.json"
+CARD_BODY = (
+    "Our riders carry a card machine. Debit and credit cards are accepted at "
+    "your door."
+)
+CARD_SOURCE = "Payment methods › Card on delivery"
 
 EXPECTED_TOOL_NAMES = [
     "search_help",
@@ -264,7 +269,7 @@ def test_A4b_tool_inputs_and_text_outputs(tmp_path: Path) -> None:
     customer_agent = _agent_module()
     model = _CapturingFakeChatModel(
         replies=[
-            {"tool": "search_help", "args": {"query": "Can I pay with card?"}},
+            {"tool": "search_help", "args": {"query": CARD_BODY}},
             {"tool": "get_my_orders", "args": {}},
             {"tool": "get_order", "args": {"order_id": "QB-1005"}},
             {"tool": "find_products", "args": {"query": "kettle"}},
@@ -330,7 +335,7 @@ def test_A4c_read_tools_real_data(tmp_path: Path) -> None:
     customer_agent = _agent_module()
     model = FakeChatModel(
         replies=[
-            {"tool": "search_help", "args": {"query": "Can I pay with card?"}},
+            {"tool": "search_help", "args": {"query": CARD_BODY}},
             {"tool": "get_my_orders", "args": {}},
             {"tool": "get_order", "args": {"order_id": "QB-1005"}},
             {"tool": "find_products", "args": {"query": "kettle"}},
@@ -608,11 +613,6 @@ def test_A4_eligible_refund_refused_until_feature6(tmp_path: Path) -> None:
 # ------------------------------------------------- Tasks 2 (A5 and A6)
 
 
-CARD_BODY = (
-    "Our riders carry a card machine. Debit and credit cards are accepted at "
-    "your door."
-)
-CARD_SOURCE = "Payment methods › Card on delivery"
 ROMAN_FAQ_BODY = (
     "Delivered order ki cheez ka refund chat mein maangein. 1,000 rupay tak "
     "ka refund foran approve hota hai. Is se zyada ka refund hamari team "
