@@ -4,8 +4,9 @@ import os
 import secrets
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 from copilot.config import (
@@ -52,17 +53,15 @@ def _new_token(sessions: dict[str, str]) -> str:
 
 
 def _require_session(
-    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
     sessions: dict[str, str],
 ) -> tuple[str, str]:
     """Return the token customer ID and token, or raise HTTP 401."""
-    header = request.headers.get("authorization")
-    if not isinstance(header, str) or not header.strip():
+    if credentials is None:
         raise HTTPException(status_code=401, detail=_AUTH_ERROR)
-    parts = header.split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer":
+    if credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=401, detail=_AUTH_ERROR)
-    token = parts[1].strip()
+    token = credentials.credentials.strip()
     if not token:
         raise HTTPException(status_code=401, detail=_AUTH_ERROR)
     customer_id = sessions.get(token)
@@ -126,6 +125,7 @@ def create_app(
         log_path=log_path,
     )
     sessions: dict[str, str] = {}
+    bearer_scheme = HTTPBearer(auto_error=False)
 
     app = FastAPI(title="QuickBasket Customer Assistant")
     app.state.max_messages = max_messages
@@ -183,16 +183,25 @@ def create_app(
         }
 
     @app.post("/api/logout")
-    def logout(request: Request) -> dict[str, bool]:
+    def logout(
+        credentials: HTTPAuthorizationCredentials | None = Depends(
+            bearer_scheme
+        ),
+    ) -> dict[str, bool]:
         """Invalidate the bearer token used for this request."""
-        _, token = _require_session(request, sessions)
+        _, token = _require_session(credentials, sessions)
         sessions.pop(token, None)
         return {"ok": True}
 
     @app.post("/api/chat")
-    def chat(body: _ChatRequest, request: Request) -> dict[str, Any]:
+    def chat(
+        body: _ChatRequest,
+        credentials: HTTPAuthorizationCredentials | None = Depends(
+            bearer_scheme
+        ),
+    ) -> dict[str, Any]:
         """Run one customer message with the customer ID taken from the token."""
-        customer_id, _ = _require_session(request, sessions)
+        customer_id, _ = _require_session(credentials, sessions)
         result = chat_once(
             agent,
             customer_id,
@@ -207,9 +216,13 @@ def create_app(
         }
 
     @app.get("/api/tickets")
-    def tickets(request: Request) -> dict[str, Any]:
+    def tickets(
+        credentials: HTTPAuthorizationCredentials | None = Depends(
+            bearer_scheme
+        ),
+    ) -> dict[str, Any]:
         """List only the logged-in customer's own tickets."""
-        customer_id, _ = _require_session(request, sessions)
+        customer_id, _ = _require_session(credentials, sessions)
         return {"tickets": actual_desk.for_customer(customer_id)}
 
     return app
