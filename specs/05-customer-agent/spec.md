@@ -132,3 +132,5 @@ Customers will chat with QuickBasket on the website with no staff member inside 
 - v2 (2026-12-23): removed function signatures, class and field names, library calls and file paths; revised A5-b, A5-c and A5-e to check instructions, tool results and data returned with a fake model; corrected A2-a token wording; added document and section sources plus one Open question to section 7.
 - v3 (2026-12-23): closed the open question in section 7: a failed login with an unknown customer ID logs the attempted ID as the customer ID after personal data masking and cut to at most 500 characters; added to rule A12 and acceptance criterion A12-f.
 - v4 (2026-12-23): in the A4-c test, `search_help` is queried with the exact "Card on delivery" section text, because offline fake embeddings do not understand meaning. The real question is checked by hand in "Try it".
+- v5 (2026-12-23), my decision: until Feature 6 is built, request_refund
+  refuses eligible refunds too. Nothing is paid and no ticket is created.
