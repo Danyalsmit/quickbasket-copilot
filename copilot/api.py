@@ -21,6 +21,7 @@ from copilot.customer_agent import (
     load_customers,
 )
 from copilot.knowledge import HelpSearch
+from copilot.logs import log_event
 from copilot.store import Store
 from copilot.tickets import TicketDesk
 
@@ -145,17 +146,36 @@ def create_app(
     @app.post("/api/login")
     def login(body: _LoginRequest) -> dict[str, str]:
         """Check customer ID and last 4 digits, then issue a random token."""
+        customer_id = body.customer_id
         if not check_login(
             actual_customers,
-            body.customer_id,
+            customer_id,
             body.last4,
         ):
+            attempted_id = (
+                customer_id
+                if isinstance(customer_id, str)
+                else str(customer_id or "")
+            )
+            log_event(
+                log_path,
+                "login",
+                level="WARNING",
+                customer_id=attempted_id,
+                ok=False,
+            )
             raise HTTPException(status_code=401, detail=_LOGIN_ERROR)
-        customer_id = body.customer_id
         customer = actual_customers[customer_id]
         name = customer.get("name", "")
         token = _new_token(sessions)
         sessions[token] = customer_id
+        log_event(
+            log_path,
+            "login",
+            level="INFO",
+            customer_id=customer_id,
+            ok=True,
+        )
         return {
             "token": token,
             "customer_id": customer_id,
