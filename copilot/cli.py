@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
@@ -274,6 +275,7 @@ def _wait_for_index_ready(
 
 def _run_rebuild_index() -> None:
     """Rebuild the configured Pinecone help index and print the counts."""
+    load_dotenv()
     index_name = _read_setting("PINECONE_INDEX_NAME")
     embeddings = get_embeddings()
     client = get_vector_client()

@@ -618,6 +618,39 @@ def test_K5b_rebuild_twice_no_duplicates(
     assert matches[0]["text"] == LIMESCALE_BODY
 
 
+def test_K5c_rebuild_loads_dotenv_before_reading_index_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = memory_qdrant()
+    embeddings = fake_embeddings()
+    index_name = "k5c-index"
+    monkeypatch.delenv("PINECONE_INDEX_NAME", raising=False)
+
+    import copilot.cli as cli
+
+    def fake_load_dotenv(*args: Any, **kwargs: Any) -> bool:
+        monkeypatch.setenv("PINECONE_INDEX_NAME", index_name)
+        return True
+
+    def fake_get_embeddings() -> Any:
+        return embeddings
+
+    def fake_get_vector_client() -> Any:
+        return client
+
+    monkeypatch.setattr(cli, "load_dotenv", fake_load_dotenv, raising=False)
+    monkeypatch.setattr(cli, "get_embeddings", fake_get_embeddings)
+    monkeypatch.setattr(cli, "get_vector_client", fake_get_vector_client)
+
+    output = io.StringIO()
+    with redirect_stdout(output):
+        cli.main(["rebuild-index"])
+
+    _assert_counts_output(output.getvalue())
+    assert client.has_index(index_name)
+    assert len(client.Index(index_name).vectors) == 53
+
+
 def test_K6a_delivery_fee_top_result_and_limit() -> None:
     knowledge = _knowledge()
     client, embeddings = _build_with_fakes("k6a-index")
