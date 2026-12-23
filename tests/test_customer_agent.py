@@ -273,6 +273,7 @@ def test_A4b_tool_inputs_and_text_outputs(tmp_path: Path) -> None:
             {"tool": "get_my_orders", "args": {}},
             {"tool": "get_order", "args": {"order_id": "QB-1005"}},
             {"tool": "find_products", "args": {"query": "kettle"}},
+            "First four tools done.",
             {
                 "tool": "check_refund",
                 "args": {
@@ -315,11 +316,17 @@ def test_A4b_tool_inputs_and_text_outputs(tmp_path: Path) -> None:
         for input_name in optional:
             assert not fields[input_name].is_required()
 
+    customer_agent.chat_once(
+        agent,
+        "C-105",
+        "chat-1",
+        "Please use the first four helpers once.",
+    )
     result = customer_agent.chat_once(
         agent,
         "C-105",
         "chat-1",
-        "Please use each helper once.",
+        "Please use the remaining four helpers once.",
     )
     assert isinstance(result["reply"], str)
 
