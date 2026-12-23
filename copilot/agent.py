@@ -205,11 +205,35 @@ def _request_thread_id(request: ToolCallRequest) -> str | None:
     return None
 
 
-def _tool_error_middleware(log_path: str | Path) -> ToolErrorMiddleware:
+def _hook_customer_id(
+    runtime: Any,
+    customer_id_hook: Callable[[Any], str | None] | None,
+) -> str | None:
+    """Return the trusted customer ID from an optional middleware hook."""
+    if customer_id_hook is None:
+        return None
+    value = customer_id_hook(runtime)
+    return value if isinstance(value, str) and value else None
+
+
+def _customer_log_fields(customer_id: str | None) -> dict[str, str]:
+    """Return the optional customer_id field for a customer log line."""
+    return {"customer_id": customer_id} if customer_id is not None else {}
+
+
+def _tool_error_middleware(
+    log_path: str | Path,
+    *,
+    customer_id_hook: Callable[[Any], str | None] | None = None,
+) -> ToolErrorMiddleware:
     """Build outer tool middleware that logs errors and returns a safe message."""
     def on_error(exc: Exception, request: ToolCallRequest) -> str:
         """Log one tool exception and tell the model to apologise and offer a ticket."""
         tool_name = request.tool_call["name"]
+        customer_id = _hook_customer_id(
+            request.runtime,
+            customer_id_hook,
+        )
         log_event(
             log_path,
             "error",
@@ -217,6 +241,7 @@ def _tool_error_middleware(log_path: str | Path) -> ToolErrorMiddleware:
             where=f"tool:{tool_name}",
             error=str(exc),
             thread_id=_request_thread_id(request),
+            **_customer_log_fields(customer_id),
         )
         return (
             f"The {tool_name} tool failed unexpectedly. Apologise to the "
@@ -260,10 +285,12 @@ class _PoliteModelCallLimitMiddleware(ModelCallLimitMiddleware):
         return self.before_model(state, runtime)
 
 
-def _model_call_limit_middleware() -> ModelCallLimitMiddleware:
+def _model_call_limit_middleware(
+    run_limit: int = 8,
+) -> ModelCallLimitMiddleware:
     """Build the per-run model call limit with a polite limit notice."""
     return _PoliteModelCallLimitMiddleware(
-        run_limit=8,
+        run_limit=run_limit,
         exit_behavior="end",
     )
 
@@ -411,7 +438,11 @@ def _hitl_middleware() -> HumanInTheLoopMiddleware:
     )
 
 
-def _tool_logging_middleware(log_path: str | Path) -> Any:
+def _tool_logging_middleware(
+    log_path: str | Path,
+    *,
+    customer_id_hook: Callable[[Any], str | None] | None = None,
+) -> Any:
     """Build tool middleware that logs each call with masked args, ok and ms."""
     @wrap_tool_call
     def log_tool_call(
@@ -423,6 +454,10 @@ def _tool_logging_middleware(log_path: str | Path) -> Any:
         raw_args = request.tool_call.get("args")
         args = dict(raw_args) if isinstance(raw_args, dict) else {}
         thread_id = _request_thread_id(request)
+        customer_id = _hook_customer_id(
+            request.runtime,
+            customer_id_hook,
+        )
         started = time.perf_counter()
         ok = False
         try:
@@ -440,6 +475,7 @@ def _tool_logging_middleware(log_path: str | Path) -> Any:
                 args=args,
                 ok=ok,
                 ms=ms,
+                **_customer_log_fields(customer_id),
             )
 
     return log_tool_call
@@ -476,13 +512,23 @@ def _record_block(
     log_path: str | Path,
     thread_state: dict[str, dict[str, Any]],
     thread_id: str | None,
+    *,
+    customer_id: str | None = None,
+    desk: Any = None,
 ) -> None:
     """Count one blocked message and flag the chat once at three blocks."""
     entry = _thread_state_entry(thread_state, thread_id)
     entry["blocks"] = int(entry.get("blocks", 0)) + 1
     if entry["blocks"] < 3 or entry.get("flagged"):
         return
-    result = store.create_ticket("Chat blocked 3 times", "other", "high")
+    if desk is not None and customer_id is not None:
+        result = desk.create(
+            customer_id,
+            "chat_flagged",
+            "Chat blocked 3 times",
+        )
+    else:
+        result = store.create_ticket("Chat blocked 3 times", "other", "high")
     if isinstance(result, dict) and result.get("ok"):
         entry["flagged"] = True
         log_event(
@@ -491,6 +537,7 @@ def _record_block(
             level="WARNING",
             thread_id=thread_id,
             ticket_id=result.get("ticket_id"),
+            **_customer_log_fields(customer_id),
         )
 
 
@@ -502,12 +549,16 @@ class _InputGuardMiddleware(AgentMiddleware):
         store: Store,
         log_path: str | Path,
         thread_state: dict[str, dict[str, Any]],
+        customer_id_hook: Callable[[Any], str | None] | None = None,
+        desk: Any = None,
     ) -> None:
-        """Keep the store, log path and per-agent chat counter map."""
+        """Keep the store, log path, counters and optional customer hooks."""
         super().__init__()
         self.store = store
         self.log_path = log_path
         self.thread_state = thread_state
+        self.customer_id_hook = customer_id_hook
+        self.desk = desk
 
     @hook_config(can_jump_to=["end"])
     def before_model(
@@ -524,11 +575,14 @@ class _InputGuardMiddleware(AgentMiddleware):
             return None
         raw_text = visible_text(message.content)
         thread_id = _current_thread_id()
+        customer_id = _hook_customer_id(runtime, self.customer_id_hook)
+        customer_fields = _customer_log_fields(customer_id)
         log_event(
             self.log_path,
             "message_in",
             thread_id=thread_id,
             text=raw_text,
+            **customer_fields,
         )
         rule = check_input(raw_text)
         if rule is None:
@@ -541,18 +595,22 @@ class _InputGuardMiddleware(AgentMiddleware):
             thread_id=thread_id,
             rule=rule,
             text=raw_text,
+            **customer_fields,
         )
         log_event(
             self.log_path,
             "message_out",
             thread_id=thread_id,
             text=_BLOCKED_REPLY,
+            **customer_fields,
         )
         _record_block(
             self.store,
             self.log_path,
             self.thread_state,
             thread_id,
+            customer_id=customer_id,
+            desk=self.desk,
         )
         return {
             "messages": [
@@ -586,11 +644,13 @@ class _InputGuardMiddleware(AgentMiddleware):
         text = visible_text(message.content)
         if text == _BLOCKED_REPLY:
             return None
+        customer_id = _hook_customer_id(runtime, self.customer_id_hook)
         log_event(
             self.log_path,
             "message_out",
             thread_id=_current_thread_id(),
             text=text,
+            **_customer_log_fields(customer_id),
         )
         return None
 
@@ -607,9 +667,18 @@ def _input_guard_middleware(
     store: Store,
     log_path: str | Path,
     thread_state: dict[str, dict[str, Any]],
+    *,
+    customer_id_hook: Callable[[Any], str | None] | None = None,
+    desk: Any = None,
 ) -> AgentMiddleware:
     """Build the first middleware that guards and logs customer messages."""
-    return _InputGuardMiddleware(store, log_path, thread_state)
+    return _InputGuardMiddleware(
+        store,
+        log_path,
+        thread_state,
+        customer_id_hook=customer_id_hook,
+        desk=desk,
+    )
 
 
 class _LeakGuardMiddleware(AgentMiddleware):
@@ -620,12 +689,16 @@ class _LeakGuardMiddleware(AgentMiddleware):
         store: Store,
         log_path: str | Path,
         thread_state: dict[str, dict[str, Any]],
+        customer_id_hook: Callable[[Any], str | None] | None = None,
+        desk: Any = None,
     ) -> None:
-        """Keep the store, log path and per-agent chat counter map."""
+        """Keep the store, log path, counters and optional customer hooks."""
         super().__init__()
         self.store = store
         self.log_path = log_path
         self.thread_state = thread_state
+        self.customer_id_hook = customer_id_hook
+        self.desk = desk
 
     @hook_config(can_jump_to=["end"])
     def after_model(
@@ -644,23 +717,29 @@ class _LeakGuardMiddleware(AgentMiddleware):
             return None
 
         thread_id = _current_thread_id()
+        customer_id = _hook_customer_id(runtime, self.customer_id_hook)
+        customer_fields = _customer_log_fields(customer_id)
         log_event(
             self.log_path,
             "prompt_leak_blocked",
             level="WARNING",
             thread_id=thread_id,
+            **customer_fields,
         )
         log_event(
             self.log_path,
             "message_out",
             thread_id=thread_id,
             text=_BLOCKED_REPLY,
+            **customer_fields,
         )
         _record_block(
             self.store,
             self.log_path,
             self.thread_state,
             thread_id,
+            customer_id=customer_id,
+            desk=self.desk,
         )
         return {
             "messages": [
@@ -684,9 +763,18 @@ def _leak_guard_middleware(
     store: Store,
     log_path: str | Path,
     thread_state: dict[str, dict[str, Any]],
+    *,
+    customer_id_hook: Callable[[Any], str | None] | None = None,
+    desk: Any = None,
 ) -> AgentMiddleware:
     """Build the leak guard middleware placed last in the middleware list."""
-    return _LeakGuardMiddleware(store, log_path, thread_state)
+    return _LeakGuardMiddleware(
+        store,
+        log_path,
+        thread_state,
+        customer_id_hook=customer_id_hook,
+        desk=desk,
+    )
 
 
 def _r5_detector(
