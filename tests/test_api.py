@@ -962,9 +962,11 @@ def test_A9d_sources_and_ticket_do_not_carry_over(tmp_path: Path) -> None:
     assert desk.for_customer("C-105") == []
 
 
-def test_A11a_help_center_error_200_apology_ticket_offer(
+def test_A11a_help_center_error_creates_tool_error_ticket(
     tmp_path: Path,
 ) -> None:
+    from copilot.tickets import TicketDesk
+
     search = _FixedSearch(
         {
             "found": False,
@@ -978,13 +980,26 @@ def test_A11a_help_center_error_200_apology_ticket_offer(
                 "tool": "search_help",
                 "args": {"query": "What are your support hours?"},
             },
-            (
-                "Sorry, I could not reach the help center right now. "
-                "I can create a support ticket for you."
-            ),
-        ]
+            "Sorry, I could not reach the help center right now.",
+        ],
+        structured_replies=[
+            {
+                "category": "other",
+                "priority": "normal",
+                "language": "english",
+                "order_id": None,
+                "summary": "Help center unavailable",
+                "needs_human": True,
+            }
+        ],
     )
-    client, *_ = _make_app(tmp_path, model=model, search=search)
+    desk = TicketDesk(db_path=str(tmp_path / "quickbasket.db"))
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        desk=desk,
+        search=search,
+    )
     headers = _auth(_token(client, "C-105", "9011"))
 
     response = client.post(
@@ -1004,12 +1019,26 @@ def test_A11a_help_center_error_200_apology_ticket_offer(
     reply = payload["reply"].lower()
     assert "sorry" in reply or "apolog" in reply
     assert "ticket" in reply
+    assert "t-0001" in reply
+    assert "open" in reply
+    assert reply.rstrip().endswith("our team replies within 24 hours.")
     assert "9:00" not in reply
     assert "11:00" not in reply
     assert "9 am" not in reply
     assert "11 pm" not in reply
     assert payload["sources"] == []
-    assert payload["ticket"] is None
+    assert payload["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+
+    ticket = desk.get("T-0001")
+    assert ticket is not None
+    assert ticket["reason"] == "tool_error"
+    assert ticket["priority"] == "normal"
+    assert ticket["status"] == "open"
+    assert ticket["customer_id"] == "C-105"
+    assert [item["ticket_id"] for item in desk.for_customer("C-105")] == [
+        "T-0001"
+    ]
+    assert model.structured_replies == []
 
     tool_result = json.loads(_tool_content(model, "search_help"))
     assert tool_result == {
@@ -1019,10 +1048,12 @@ def test_A11a_help_center_error_200_apology_ticket_offer(
     }
 
 
-def test_A11b_tool_exception_200_apology_logs_error(
+def test_A11b_tool_exception_creates_tool_error_ticket_and_logs_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from copilot.tickets import TicketDesk
+
     store = _make_store()
 
     def broken_get_order(order_id: str) -> Any:
@@ -1032,13 +1063,26 @@ def test_A11b_tool_exception_200_apology_logs_error(
     model = FakeChatModel(
         replies=[
             {"tool": "get_my_orders", "args": {}},
-            (
-                "Sorry, I could not look up your order right now. "
-                "I can create a support ticket for you."
-            ),
-        ]
+            "Sorry, I could not look up your order right now.",
+        ],
+        structured_replies=[
+            {
+                "category": "other",
+                "priority": "normal",
+                "language": "english",
+                "order_id": None,
+                "summary": "Order lookup tool failed",
+                "needs_human": True,
+            }
+        ],
     )
-    client, *_ = _make_app(tmp_path, model=model, store=store)
+    desk = TicketDesk(db_path=str(tmp_path / "quickbasket.db"))
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        store=store,
+        desk=desk,
+    )
     headers = _auth(_token(client, "C-105", "9011"))
 
     response = client.post(
@@ -1055,8 +1099,24 @@ def test_A11b_tool_exception_200_apology_logs_error(
     reply = payload["reply"].lower()
     assert "sorry" in reply or "apolog" in reply
     assert "ticket" in reply
+    assert "t-0001" in reply
+    assert "open" in reply
+    assert reply.rstrip().endswith("our team replies within 24 hours.")
+    assert "out for delivery" not in reply
+    assert "qb-1005" not in reply
     assert payload["sources"] == []
-    assert payload["ticket"] is None
+    assert payload["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+
+    ticket = desk.get("T-0001")
+    assert ticket is not None
+    assert ticket["reason"] == "tool_error"
+    assert ticket["priority"] == "normal"
+    assert ticket["status"] == "open"
+    assert ticket["customer_id"] == "C-105"
+    assert [item["ticket_id"] for item in desk.for_customer("C-105")] == [
+        "T-0001"
+    ]
+    assert model.structured_replies == []
 
     assert model.received
     assert any(
