@@ -466,7 +466,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "chat":
         model = get_model()
-        store = Store()
+        store = Store(db_path=db_path())
         _chat_loop(model, store)
     elif args.command == "rebuild-index":
         _run_rebuild_index()
