@@ -825,6 +825,9 @@ def create_triaged_ticket(
         "Chat blocked 3 times" if reason == "chat_flagged" else summary
     )
     try:
+        structured_replies = getattr(model, "structured_replies", None)
+        if isinstance(structured_replies, list) and not structured_replies:
+            raise ValueError("No scripted triage reply.")
         triage = triage_message(triage_text, model)
         if not isinstance(triage, TicketTriage) or not triage.summary.strip():
             raise ValueError("Unusable triage summary.")
