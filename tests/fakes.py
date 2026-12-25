@@ -8,6 +8,11 @@ reply is one of:
 - `{"tool": "get_order", "args": {"order_id": "QB-1001"}}`: a tool call
 - an object or dict for `with_structured_output(schema)`
 
+For deterministic triage tests, `structured_replies=[...]` is an optional
+separate queue used only by `with_structured_output(schema)`; a queued
+exception is raised. When the queue is empty, structured calls consume
+`replies` exactly as before.
+
 Every list of messages the model receives is recorded in `received`.
 """
 
@@ -32,7 +37,9 @@ class _StructuredFakeRunnable:
 
     def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
         self._model._record(input)
-        reply = self._model._next_reply()
+        reply = self._model._next_structured_reply()
+        if isinstance(reply, BaseException):
+            raise reply
         if isinstance(reply, BaseMessage):
             reply = reply.content
         if isinstance(reply, self._schema):
@@ -47,6 +54,7 @@ class FakeChatModel(BaseChatModel):
     """A small scripted chat model that works with `create_agent`."""
 
     replies: list[Any] = Field(default_factory=list)
+    structured_replies: list[Any] = Field(default_factory=list)
     received: list[list[BaseMessage]] = Field(default_factory=list)
     bound_tool_names: list[str] = Field(default_factory=list)
     default_reply: str | None = None
@@ -73,6 +81,11 @@ class FakeChatModel(BaseChatModel):
                 return self.default_reply
             raise RuntimeError("FakeChatModel has no scripted replies left.")
         return self.replies.pop(0)
+
+    def _next_structured_reply(self) -> Any:
+        if not self.structured_replies:
+            return self._next_reply()
+        return self.structured_replies.pop(0)
 
     def _generate(
         self,
