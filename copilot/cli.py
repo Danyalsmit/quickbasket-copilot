@@ -14,6 +14,7 @@ from langgraph.types import Command
 from copilot.agent import build_agent
 from copilot.config import (
     _read_setting,
+    db_path,
     get_embeddings,
     get_model,
     get_vector_client,
@@ -22,6 +23,11 @@ from copilot.knowledge import build_index
 from copilot.logs import summarize_logs
 from copilot.safety import visible_text
 from copilot.store import Store
+from copilot.tickets import (
+    TicketDesk,
+    approve_refund_ticket,
+    reject_refund_ticket,
+)
 
 
 def _consume_updates(
@@ -289,6 +295,116 @@ def _run_rebuild_index() -> None:
     print(f"Chunks: {counts['chunks']}")
 
 
+def _staff_desk() -> TicketDesk:
+    """Create a staff desk on the configured shared database and log file."""
+    desk = TicketDesk(db_path=db_path())
+    desk.log_path = "logs/copilot.jsonl"
+    return desk
+
+
+def _print_ticket(ticket: dict[str, Any]) -> None:
+    """Print every documented ticket field for the staff detail view."""
+    for key in (
+        "ticket_id",
+        "customer_id",
+        "order_id",
+        "category",
+        "priority",
+        "status",
+        "reason",
+        "summary",
+        "chat_summary",
+        "created_at",
+        "updated_at",
+        "staff_reply",
+        "internal_note",
+        "refund_sku",
+        "refund_amount",
+        "refund_reason",
+    ):
+        value = ticket.get(key)
+        print(f"{key}: {value}")
+
+
+def _run_staff_read(args: argparse.Namespace) -> None:
+    """List open tickets or print one ticket's complete staff details."""
+    desk = _staff_desk()
+    if args.staff_action == "tickets":
+        for ticket in desk.open_tickets():
+            print(
+                f"{ticket['ticket_id']} | {ticket['priority']} | "
+                f"{ticket['status']} | {ticket['customer_id']} | "
+                f"{ticket['summary']}"
+            )
+        return
+    ticket = desk.get(args.ticket_id)
+    if ticket is None:
+        print(f"Error: Ticket {args.ticket_id} was not found.")
+        return
+    _print_ticket(ticket)
+
+
+def _run_staff_write(args: argparse.Namespace) -> None:
+    """Reply to or change the status of one ticket."""
+    desk = _staff_desk()
+    if args.staff_action == "reply":
+        result = desk.reply(args.ticket_id, args.text)
+        if result.get("ok") is True:
+            ticket = desk.get(args.ticket_id)
+            status = ticket["status"] if ticket is not None else "waiting_on_customer"
+            print(f"{args.ticket_id} {status}")
+        else:
+            print(
+                f"Error: {args.ticket_id} reply refused: "
+                f"{result.get('error', 'Ticket cannot be replied to.')}"
+            )
+        return
+    result = desk.set_status(args.ticket_id, args.status)
+    if result.get("ok") is True:
+        print(f"{args.ticket_id} {args.status}")
+    else:
+        print(
+            f"Error: {args.ticket_id} status change refused: "
+            f"{result.get('error', 'Ticket status cannot be changed.')}"
+        )
+
+
+def _run_staff_refund(args: argparse.Namespace) -> None:
+    """Approve or reject one refund ticket using the shared database."""
+    desk = _staff_desk()
+    if args.staff_action == "approve":
+        data_dir = str(Path(__file__).resolve().parent.parent / "data")
+        store = Store(
+            data_dir=data_dir,
+            today=None,
+            db_path=db_path(),
+        )
+        result = approve_refund_ticket(desk, store, args.ticket_id)
+        if result.get("ok") is True:
+            print(
+                f"{args.ticket_id} resolved | "
+                f"{result['refund_id']} | amount {result['amount']}"
+            )
+        else:
+            print(
+                f"Error: {args.ticket_id} could not be approved: "
+                f"{result.get('error', 'Refund refused.')}"
+            )
+        return
+    reason = args.reason.strip() if isinstance(args.reason, str) else ""
+    if not reason:
+        print(f"Error: {args.ticket_id} rejection reason cannot be empty.")
+        return
+    result = reject_refund_ticket(desk, args.ticket_id, reason)
+    if result.get("ok") is True:
+        print(f"{args.ticket_id} resolved | rejected")
+    else:
+        print(
+            f"Error: {args.ticket_id} could not be rejected: "
+            f"{result.get('error', 'Refund rejection refused.')}"
+        )
+
+
 def main(argv: list[str] | None = None) -> None:
     """Run the QuickBasket command line interface."""
     parser = argparse.ArgumentParser(prog="python -m copilot.cli")
@@ -306,6 +422,46 @@ def main(argv: list[str] | None = None) -> None:
         metavar="N",
         help="Show the last N log lines in readable form.",
     )
+    staff_parser = subparsers.add_parser(
+        "staff",
+        help="Show or change support tickets.",
+    )
+    staff_subparsers = staff_parser.add_subparsers(
+        dest="staff_action",
+        required=True,
+    )
+    staff_subparsers.add_parser(
+        "tickets",
+        help="List open tickets.",
+    )
+    ticket_parser = staff_subparsers.add_parser(
+        "ticket",
+        help="Show one ticket's details.",
+    )
+    ticket_parser.add_argument("ticket_id")
+    approve_parser = staff_subparsers.add_parser(
+        "approve",
+        help="Approve a refund ticket.",
+    )
+    approve_parser.add_argument("ticket_id")
+    reject_parser = staff_subparsers.add_parser(
+        "reject",
+        help="Reject a refund ticket.",
+    )
+    reject_parser.add_argument("ticket_id")
+    reject_parser.add_argument("reason")
+    reply_parser = staff_subparsers.add_parser(
+        "reply",
+        help="Reply to a ticket.",
+    )
+    reply_parser.add_argument("ticket_id")
+    reply_parser.add_argument("text")
+    status_parser = staff_subparsers.add_parser(
+        "status",
+        help="Change a ticket status.",
+    )
+    status_parser.add_argument("ticket_id")
+    status_parser.add_argument("status")
     args = parser.parse_args(argv)
 
     if args.command == "chat":
@@ -319,6 +475,13 @@ def main(argv: list[str] | None = None) -> None:
             _print_summary("logs/copilot.jsonl")
         else:
             _print_last("logs/copilot.jsonl", args.last)
+    elif args.command == "staff":
+        if args.staff_action in ("tickets", "ticket"):
+            _run_staff_read(args)
+        elif args.staff_action in ("approve", "reject"):
+            _run_staff_refund(args)
+        elif args.staff_action in ("reply", "status"):
+            _run_staff_write(args)
 
 
 if __name__ == "__main__":
