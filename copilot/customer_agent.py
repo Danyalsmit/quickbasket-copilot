@@ -24,6 +24,7 @@ from copilot.agent import (
 )
 from copilot.safety import visible_text
 from copilot.store import Store, normalize_order_id
+from copilot.tickets import attach_refund_note, create_triaged_ticket
 
 CUSTOMER_TOOL_NAMES = [
     "search_help",
@@ -222,6 +223,7 @@ def _build_tools(
     desk: Any,
     search: Any,
     customers: dict[str, dict[str, Any]],
+    model: Any = None,
 ) -> list[BaseTool]:
     """Build the eight session-bound customer tools for supplied parts."""
 
@@ -346,16 +348,139 @@ def _build_tools(
             check = _unknown_refund_result()
         else:
             check = store.check_refund(owned_id, sku, reason)
-        if check.get("eligible") is True:
+        if check.get("eligible") is not True:
             return _json_text(
-                {"result": "refused", "message": _REFUND_NOT_AVAILABLE_MESSAGE}
+                {
+                    "result": "refused",
+                    "message": str(check.get("message", "Order not found.")),
+                }
             )
-        return _json_text(
-            {
-                "result": "refused",
-                "message": str(check.get("message", "Order not found.")),
-            }
+
+        amount = check.get("amount")
+        if not isinstance(amount, int) or isinstance(amount, bool):
+            return _json_text(
+                {
+                    "result": "refused",
+                    "message": "Refund amount is invalid.",
+                }
+            )
+        if amount <= 1000:
+            issued = store.issue_refund(owned_id, sku, reason)
+            if issued.get("ok") is not True:
+                return _json_text(
+                    {
+                        "result": "refused",
+                        "message": str(
+                            issued.get("error", "Refund was refused.")
+                        ),
+                    }
+                )
+            refund_id = issued["refund_id"]
+            paid_amount = issued["amount"]
+            desk.log_refund_paid(refund_id, paid_amount, customer_id)
+            return _json_text(
+                {
+                    "result": "paid",
+                    "refund_id": refund_id,
+                    "amount": paid_amount,
+                }
+            )
+
+        clean_sku = str(sku).strip()
+        clean_reason = str(reason).strip()
+        existing = desk.open_ticket_for_order(customer_id, owned_id)
+        if existing is None:
+            summary = f"Refund request for {clean_sku} on {owned_id}"
+            created = create_triaged_ticket(
+                desk,
+                model,
+                customer_id,
+                "refund_review",
+                summary,
+                category="refund",
+                priority="high",
+                order_id=owned_id,
+                refund={
+                    "sku": clean_sku,
+                    "amount": amount,
+                    "refund_reason": clean_reason,
+                },
+                message=summary,
+            )
+            if created.get("ok") is not True:
+                return _json_text(
+                    {
+                        "result": "refused",
+                        "message": str(
+                            created.get("error", "Could not create ticket.")
+                        ),
+                    }
+                )
+            return _json_text(
+                {
+                    "result": "ticket",
+                    "ticket_id": created["ticket_id"],
+                    "status": created["status"],
+                    "amount": amount,
+                }
+            )
+
+        has_refund_details = (
+            existing.get("refund_sku") not in (None, "")
+            and existing.get("refund_amount") is not None
+            and existing.get("refund_reason") not in (None, "")
         )
+        if not has_refund_details:
+            attached = desk.attach_refund_details(
+                existing["ticket_id"],
+                clean_sku,
+                amount,
+                clean_reason,
+            )
+            if attached.get("ok") is not True:
+                return _json_text(
+                    {
+                        "result": "refused",
+                        "message": str(
+                            attached.get("error", "Could not update ticket.")
+                        ),
+                    }
+                )
+            return _json_text(
+                {
+                    "result": "ticket",
+                    "ticket_id": attached["ticket_id"],
+                    "status": attached["status"],
+                    "amount": amount,
+                    "existing": True,
+                }
+            )
+
+        attach_refund_note(
+            desk,
+            existing["ticket_id"],
+            clean_sku,
+            amount,
+            clean_reason,
+        )
+        existing_sku = str(existing.get("refund_sku") or "").strip().upper()
+        if existing_sku == clean_sku.upper():
+            return _json_text(
+                {
+                    "result": "ticket",
+                    "ticket_id": existing["ticket_id"],
+                    "status": existing["status"],
+                    "amount": existing.get("refund_amount", amount),
+                    "existing": True,
+                    "message": "This item is already with staff.",
+                }
+            )
+        message = (
+            f"Refund for {clean_sku} was not submitted because ticket "
+            f"{existing['ticket_id']} is {existing['status']} for another "
+            f"item. Please ask again after {existing['ticket_id']} is decided."
+        )
+        return _json_text({"result": "refused", "message": message})
 
     @tool(args_schema=_CreateTicketArgs)
     def create_ticket(
@@ -568,7 +693,8 @@ def build_customer_agent(
     """
     saver = checkpointer if checkpointer is not None else InMemorySaver()
     thread_state: dict[str, dict[str, Any]] = {}
-    tools = _build_tools(store, desk, search, customers)
+    desk.log_path = log_path
+    tools = _build_tools(store, desk, search, customers, model)
     # Bind once at build so callers can inspect the eight bound tools.
     model.bind_tools(tools)
     agent = create_agent(

@@ -367,6 +367,20 @@ class TicketDesk:
                     refund_reason,
                 ),
             )
+        self._log_event(
+            "ticket_created",
+            ticket_id=ticket_id,
+            reason=reason,
+            priority=stored_priority,
+            customer_id=customer_id,
+        )
+        if reason == "refund_review" and refund_amount is not None:
+            self._log_event(
+                "refund_ticket",
+                ticket_id=ticket_id,
+                amount=refund_amount,
+                customer_id=customer_id,
+            )
         return {
             "ok": True,
             "ticket_id": ticket_id,
@@ -412,17 +426,146 @@ class TicketDesk:
             )
         return {"ok": True}
 
-    def _log_ticket_updated(self, ticket_id: str, status: str) -> None:
-        """Write one INFO ticket_updated line only when a log path is set."""
+    def _log_event(self, event: str, **fields: Any) -> None:
+        """Write one INFO log line only when this desk has a log path."""
         if self.log_path is None:
             return
-        log_event(
-            self.log_path,
-            "ticket_updated",
-            level="INFO",
+        log_event(self.log_path, event, level="INFO", **fields)
+
+    def _log_ticket_updated(
+        self,
+        ticket_id: str,
+        status: str,
+        customer_id: str | None = None,
+    ) -> None:
+        """Write one INFO ticket_updated line only when a log path is set."""
+        fields: dict[str, Any] = {
+            "ticket_id": ticket_id,
+            "status": status,
+        }
+        if customer_id is not None:
+            fields["customer_id"] = customer_id
+        self._log_event("ticket_updated", **fields)
+
+    def log_refund_paid(
+        self,
+        refund_id: str,
+        amount: int,
+        customer_id: str | None = None,
+    ) -> None:
+        """Log one successful automatic or staff-approved refund payment."""
+        fields: dict[str, Any] = {
+            "refund_id": refund_id,
+            "amount": amount,
+        }
+        if customer_id is not None:
+            fields["customer_id"] = customer_id
+        self._log_event("refund_paid", **fields)
+
+    def open_ticket_for_order(
+        self,
+        customer_id: str,
+        order_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Return the oldest open ticket for this customer and order."""
+        columns = ", ".join(_TICKET_FIELDS)
+        if order_id is None:
+            return None
+        normalized = normalize_order_id(order_id)
+        if normalized is None:
+            return None
+        with self._db.connection() as connection:
+            row = connection.execute(
+                f"SELECT {columns} FROM tickets "
+                "WHERE customer_id = ? AND order_id = ? "
+                "AND status NOT IN ('resolved', 'closed') "
+                "ORDER BY rowid LIMIT 1",
+                (customer_id, normalized),
+            ).fetchone()
+        if row is None:
+            return None
+        return _ticket_from_row(row)
+
+    def attach_refund_details(
+        self,
+        ticket_id: str,
+        sku: str,
+        amount: int,
+        refund_reason: str,
+    ) -> dict[str, Any]:
+        """Attach refund details to an open ticket that has none.
+
+        Keeps the ticket number, original reason and current status, raises its
+        priority to the higher of its current priority and high, advances the
+        updated time, and logs ticket_updated and refund_ticket.
+        """
+        if not isinstance(sku, str) or not sku.strip():
+            return {"ok": False, "error": "Refund SKU is required."}
+        if (
+            not isinstance(amount, int)
+            or isinstance(amount, bool)
+            or amount <= 0
+        ):
+            return {"ok": False, "error": "Refund amount is invalid."}
+        if not isinstance(refund_reason, str) or not refund_reason.strip():
+            return {"ok": False, "error": "Refund reason is required."}
+        clean_sku = sku.strip()
+        clean_reason = refund_reason.strip()
+        with self._db.write_transaction() as connection:
+            row = connection.execute(
+                "SELECT status, priority, updated_at, customer_id, "
+                "refund_sku, refund_amount, refund_reason "
+                "FROM tickets WHERE ticket_id = ?",
+                (ticket_id,),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": "Ticket not found."}
+            current_status = row["status"]
+            if current_status in ("resolved", "closed"):
+                return {
+                    "ok": False,
+                    "error": "Resolved or closed tickets cannot be updated.",
+                }
+            has_refund_details = (
+                row["refund_sku"] not in (None, "")
+                or row["refund_amount"] is not None
+                or row["refund_reason"] not in (None, "")
+            )
+            if has_refund_details:
+                return {
+                    "ok": False,
+                    "error": "Ticket already has refund details.",
+                }
+            priority = _highest_priority(row["priority"], "high")
+            now = _later_timestamp(row["updated_at"])
+            connection.execute(
+                "UPDATE tickets SET refund_sku = ?, refund_amount = ?, "
+                "refund_reason = ?, priority = ?, updated_at = ? "
+                "WHERE ticket_id = ?",
+                (
+                    clean_sku,
+                    amount,
+                    clean_reason,
+                    priority,
+                    now,
+                    ticket_id,
+                ),
+            )
+            customer_id = row["customer_id"]
+        self._log_ticket_updated(ticket_id, current_status, customer_id)
+        self._log_event(
+            "refund_ticket",
             ticket_id=ticket_id,
-            status=status,
+            amount=amount,
+            customer_id=customer_id,
         )
+        return {
+            "ok": True,
+            "ticket_id": ticket_id,
+            "status": current_status,
+            "existing": True,
+            "amount": amount,
+        }
 
     def set_status(self, ticket_id: str, status: str) -> dict[str, Any]:
         """Change a ticket status only when the T3 move table allows it.
@@ -435,7 +578,8 @@ class TicketDesk:
             return {"ok": False, "error": "Unknown ticket status."}
         with self._db.write_transaction() as connection:
             row = connection.execute(
-                "SELECT status, updated_at FROM tickets WHERE ticket_id = ?",
+                "SELECT status, updated_at, customer_id FROM tickets "
+                "WHERE ticket_id = ?",
                 (ticket_id,),
             ).fetchone()
             if row is None:
@@ -452,7 +596,8 @@ class TicketDesk:
                 "WHERE ticket_id = ?",
                 (status, now, ticket_id),
             )
-        self._log_ticket_updated(ticket_id, status)
+            customer_id = row["customer_id"]
+        self._log_ticket_updated(ticket_id, status, customer_id)
         return {"ok": True}
 
     def reply(self, ticket_id: str, text: str) -> dict[str, Any]:
@@ -465,7 +610,8 @@ class TicketDesk:
             return {"ok": False, "error": "Reply text cannot be empty."}
         with self._db.write_transaction() as connection:
             row = connection.execute(
-                "SELECT status, updated_at FROM tickets WHERE ticket_id = ?",
+                "SELECT status, updated_at, customer_id FROM tickets "
+                "WHERE ticket_id = ?",
                 (ticket_id,),
             ).fetchone()
             if row is None:
@@ -482,7 +628,8 @@ class TicketDesk:
                 "updated_at = ? WHERE ticket_id = ?",
                 (text, "waiting_on_customer", now, ticket_id),
             )
-        self._log_ticket_updated(ticket_id, "waiting_on_customer")
+            customer_id = row["customer_id"]
+        self._log_ticket_updated(ticket_id, "waiting_on_customer", customer_id)
         return {"ok": True}
 
     def for_customer(self, customer_id: str) -> list[dict[str, Any]]:
@@ -513,6 +660,138 @@ class TicketDesk:
                 "created_at ASC, ticket_id ASC"
             ).fetchall()
         return [_ticket_from_row(row) for row in rows]
+
+
+def attach_refund_note(
+    desk: TicketDesk,
+    ticket_id: str,
+    sku: str,
+    amount: int,
+    refund_reason: str,
+) -> dict[str, Any]:
+    """Add one masked note describing a new refund request on a ticket."""
+    note = mask_pii(
+        f"New refund request: {sku}, amount {amount}, "
+        f"refund reason {refund_reason}."
+    )
+    return desk.add_note(ticket_id, note)
+
+
+def _is_refund_ticket(ticket: dict[str, Any]) -> bool:
+    """Return True only when a ticket has all three refund details."""
+    return (
+        ticket.get("refund_sku") not in (None, "")
+        and ticket.get("refund_amount") is not None
+        and ticket.get("refund_reason") not in (None, "")
+    )
+
+
+def _resolve_ticket(
+    desk: TicketDesk,
+    ticket_id: str,
+    staff_reply: str | None = None,
+) -> dict[str, Any]:
+    """Mark an open ticket resolved, optionally saving a staff reply."""
+    with desk._db.write_transaction() as connection:
+        row = connection.execute(
+            "SELECT status, updated_at, customer_id FROM tickets "
+            "WHERE ticket_id = ?",
+            (ticket_id,),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error": "Ticket not found."}
+        current = row["status"]
+        if current in ("resolved", "closed"):
+            return {
+                "ok": False,
+                "error": "Resolved or closed tickets cannot be updated.",
+            }
+        now = _later_timestamp(row["updated_at"])
+        if staff_reply is None:
+            connection.execute(
+                "UPDATE tickets SET status = 'resolved', updated_at = ? "
+                "WHERE ticket_id = ?",
+                (now, ticket_id),
+            )
+        else:
+            connection.execute(
+                "UPDATE tickets SET status = 'resolved', staff_reply = ?, "
+                "updated_at = ? WHERE ticket_id = ?",
+                (staff_reply, now, ticket_id),
+            )
+        customer_id = row["customer_id"]
+    desk._log_ticket_updated(ticket_id, "resolved", customer_id)
+    return {"ok": True, "customer_id": customer_id}
+
+
+def approve_refund_ticket(
+    desk: TicketDesk,
+    store: Any,
+    ticket_id: str,
+) -> dict[str, Any]:
+    """Recheck every refund rule, pay once and resolve the refund ticket."""
+    ticket = desk.get(ticket_id)
+    if ticket is None:
+        return {"ok": False, "error": "Ticket not found."}
+    if ticket["status"] in ("resolved", "closed"):
+        return {
+            "ok": False,
+            "error": "Resolved or closed tickets cannot be approved.",
+        }
+    if not _is_refund_ticket(ticket):
+        return {"ok": False, "error": "Ticket has no refund details."}
+    order_id = ticket.get("order_id")
+    if not isinstance(order_id, str) or not order_id:
+        return {"ok": False, "error": "Refund ticket has no order."}
+    issued = store.issue_refund(
+        order_id,
+        ticket["refund_sku"],
+        ticket["refund_reason"],
+    )
+    if issued.get("ok") is not True:
+        return {
+            "ok": False,
+            "error": str(issued.get("error", "Refund was refused.")),
+        }
+    resolved = _resolve_ticket(desk, ticket_id)
+    if resolved.get("ok") is not True:
+        return {
+            "ok": False,
+            "error": str(
+                resolved.get("error", "Could not resolve the ticket.")
+            ),
+        }
+    refund_id = issued["refund_id"]
+    amount = issued["amount"]
+    desk.log_refund_paid(refund_id, amount, ticket["customer_id"])
+    return {"ok": True, "refund_id": refund_id, "amount": amount}
+
+
+def reject_refund_ticket(
+    desk: TicketDesk,
+    ticket_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Save a non-empty rejection reason as the reply and resolve the ticket."""
+    if not isinstance(reason, str) or not reason.strip():
+        return {"ok": False, "error": "Rejection reason cannot be empty."}
+    ticket = desk.get(ticket_id)
+    if ticket is None:
+        return {"ok": False, "error": "Ticket not found."}
+    if ticket["status"] in ("resolved", "closed"):
+        return {
+            "ok": False,
+            "error": "Resolved or closed tickets cannot be rejected.",
+        }
+    if not _is_refund_ticket(ticket):
+        return {"ok": False, "error": "Ticket has no refund details."}
+    resolved = _resolve_ticket(desk, ticket_id, staff_reply=reason)
+    if resolved.get("ok") is not True:
+        return {
+            "ok": False,
+            "error": str(resolved.get("error", "Could not reject the ticket.")),
+        }
+    return {"ok": True}
 
 
 def create_triaged_ticket(
