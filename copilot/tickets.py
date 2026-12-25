@@ -7,9 +7,12 @@ reuse, status changes, handover detection, triage and refund decisions are
 added by later tasks.
 """
 
+import re
 import sqlite3
+from datetime import datetime, timedelta
 from typing import Any
 
+from copilot.logs import log_event
 from copilot.safety import mask_pii
 from copilot.store import (
     _Database,
@@ -17,6 +20,7 @@ from copilot.store import (
     _now_iso,
     normalize_order_id,
 )
+from copilot.triage import TicketTriage, _order_id_from_text, triage_message
 
 REASONS = {
     "not_found": "normal",
@@ -26,6 +30,20 @@ REASONS = {
     "legal": "high",
     "chat_flagged": "high",
     "tool_error": "normal",
+}
+STATUSES = {
+    "open",
+    "in_progress",
+    "waiting_on_customer",
+    "resolved",
+    "closed",
+}
+MOVES = {
+    "open": {"in_progress", "waiting_on_customer", "resolved"},
+    "in_progress": {"waiting_on_customer", "resolved"},
+    "waiting_on_customer": {"in_progress", "resolved"},
+    "resolved": {"closed", "in_progress"},
+    "closed": set(),
 }
 
 _CATEGORIES = {
@@ -61,11 +79,124 @@ _TICKET_FIELDS = (
     "refund_reason",
 )
 _PUBLIC_FIELDS = ("ticket_id", "status", "summary", "order_id", "staff_reply")
+_SAFETY_WORDS = (
+    "fire",
+    "smoke",
+    "spark",
+    "sparks",
+    "shock",
+    "burn",
+    "burnt",
+    "poison",
+    "poisoning",
+    "vomit",
+    "vomiting",
+    "sick",
+    "hospital",
+    "aag",
+    "dhuan",
+    "dhuaan",
+    "bimar",
+    "bimaar",
+    "ulti",
+)
+_LEGAL_WORDS = (
+    "lawyer",
+    "wakeel",
+    "court",
+    "police",
+    "legal",
+    "viral",
+    "social media",
+    "facebook",
+    "tiktok",
+)
+_PERSON_PHRASES = (
+    "human",
+    "real person",
+    "talk to someone",
+    "talk to a person",
+    "customer care",
+    "manager",
+    "agent se baat",
+    "insaan se baat",
+    "kisi se baat",
+    "banday se baat",
+)
+
+
+def _contains_whole_phrase(text: str, phrase: str) -> bool:
+    """Return True when text contains the phrase as whole words, any case."""
+    words = phrase.split()
+    pattern = r"(?<!\w)" + r"\s+".join(re.escape(word) for word in words)
+    pattern += r"(?!\w)"
+    return re.search(pattern, text, re.IGNORECASE) is not None
+
+
+def detect_handover(text: str) -> str | None:
+    """Detect a handover reason: safety, legal, asked_for_human or None.
+
+    Safety words win over legal words, which win over requests for a person.
+    Safety and legal words match whole words in any capitals. Person phrases
+    allow any capitals and extra spaces between words.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    if any(_contains_whole_phrase(text, word) for word in _SAFETY_WORDS):
+        return "safety"
+    if any(_contains_whole_phrase(text, word) for word in _LEGAL_WORDS):
+        return "legal"
+    if any(_contains_whole_phrase(text, phrase) for phrase in _PERSON_PHRASES):
+        return "asked_for_human"
+    return None
 
 
 def _ticket_from_row(row: sqlite3.Row) -> dict[str, Any]:
     """Return one stored ticket with every documented T2 field."""
     return {field: row[field] for field in _TICKET_FIELDS}
+
+
+def _later_timestamp(previous: str | None = None) -> str:
+    """Return a non-empty ISO timestamp strictly later than previous."""
+    now = datetime.now()
+    if previous:
+        try:
+            previous_time = datetime.fromisoformat(previous)
+        except (TypeError, ValueError):
+            previous_time = None
+        if previous_time is not None and now <= previous_time:
+            now = previous_time + timedelta(microseconds=1)
+    return now.isoformat(timespec="microseconds")
+
+
+def _handover_note(
+    reason: str,
+    summary: str,
+    chat_summary: str,
+) -> str:
+    """Build one staff-only note describing a matching handover."""
+    note = f"Second handover ({reason}): {summary}"
+    if chat_summary:
+        note = f"{note} | Chat: {chat_summary}"
+    return mask_pii(note)
+
+
+def _append_note(existing: str | None, note: str) -> str:
+    """Append one note to the current internal note text."""
+    if existing:
+        return f"{existing}\n{note}"
+    return note
+
+
+def _highest_priority(*priorities: str | None) -> str:
+    """Return the highest valid priority among the supplied values."""
+    best = "low"
+    for priority in priorities:
+        if priority in _PRIORITY_RANK and (
+            _PRIORITY_RANK[priority] > _PRIORITY_RANK[best]
+        ):
+            best = priority
+    return best
 
 
 class TicketDesk:
@@ -157,6 +288,56 @@ class TicketDesk:
             refund_reason = raw_reason.strip()
 
         with self._db.write_transaction() as connection:
+            columns = ", ".join(_TICKET_FIELDS)
+            if normalized_order_id is not None:
+                duplicate = connection.execute(
+                    f"SELECT {columns} FROM tickets "
+                    "WHERE customer_id = ? AND order_id = ? "
+                    "AND status NOT IN ('resolved', 'closed') "
+                    "ORDER BY rowid LIMIT 1",
+                    (customer_id, normalized_order_id),
+                ).fetchone()
+            else:
+                duplicate = connection.execute(
+                    f"SELECT {columns} FROM tickets "
+                    "WHERE customer_id = ? AND order_id IS NULL "
+                    "AND reason = ? "
+                    "AND status NOT IN ('resolved', 'closed') "
+                    "ORDER BY rowid LIMIT 1",
+                    (customer_id, reason),
+                ).fetchone()
+            if duplicate is not None:
+                existing = _ticket_from_row(duplicate)
+                note = _handover_note(
+                    reason,
+                    summary,
+                    stored_chat_summary,
+                )
+                combined_note = _append_note(
+                    existing["internal_note"],
+                    note,
+                )
+                existing_priority = existing["priority"]
+                if reason == "safety":
+                    existing_priority = "urgent"
+                now = _later_timestamp(existing["updated_at"])
+                connection.execute(
+                    "UPDATE tickets SET internal_note = ?, priority = ?, "
+                    "updated_at = ? WHERE ticket_id = ?",
+                    (
+                        combined_note,
+                        existing_priority,
+                        now,
+                        existing["ticket_id"],
+                    ),
+                )
+                return {
+                    "ok": True,
+                    "ticket_id": existing["ticket_id"],
+                    "status": existing["status"],
+                    "existing": True,
+                }
+
             number = _allocate_counter(connection, "next_ticket_number")
             ticket_id = f"T-{number:04d}"
             now = _now_iso()
@@ -206,6 +387,104 @@ class TicketDesk:
             return None
         return _ticket_from_row(row)
 
+    def add_note(self, ticket_id: str, text: str) -> dict[str, Any]:
+        """Append a staff-only note and advance the ticket's updated time.
+
+        Returns {'ok': True} on success or {'ok': False, 'error': str} when
+        the ticket is missing or the note text is empty.
+        """
+        if not isinstance(text, str) or not text.strip():
+            return {"ok": False, "error": "Note text cannot be empty."}
+        with self._db.write_transaction() as connection:
+            row = connection.execute(
+                "SELECT internal_note, updated_at FROM tickets "
+                "WHERE ticket_id = ?",
+                (ticket_id,),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": "Ticket not found."}
+            combined_note = _append_note(row["internal_note"], text)
+            now = _later_timestamp(row["updated_at"])
+            connection.execute(
+                "UPDATE tickets SET internal_note = ?, updated_at = ? "
+                "WHERE ticket_id = ?",
+                (combined_note, now, ticket_id),
+            )
+        return {"ok": True}
+
+    def _log_ticket_updated(self, ticket_id: str, status: str) -> None:
+        """Write one INFO ticket_updated line only when a log path is set."""
+        if self.log_path is None:
+            return
+        log_event(
+            self.log_path,
+            "ticket_updated",
+            level="INFO",
+            ticket_id=ticket_id,
+            status=status,
+        )
+
+    def set_status(self, ticket_id: str, status: str) -> dict[str, Any]:
+        """Change a ticket status only when the T3 move table allows it.
+
+        A refused change leaves the ticket and its updated time unchanged and
+        writes no log. A successful change advances updated_at and logs one
+        INFO `ticket_updated` line when this desk has a log path.
+        """
+        if status not in STATUSES:
+            return {"ok": False, "error": "Unknown ticket status."}
+        with self._db.write_transaction() as connection:
+            row = connection.execute(
+                "SELECT status, updated_at FROM tickets WHERE ticket_id = ?",
+                (ticket_id,),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": "Ticket not found."}
+            current = row["status"]
+            if status not in MOVES.get(current, set()):
+                return {
+                    "ok": False,
+                    "error": f"Cannot change ticket from {current} to {status}.",
+                }
+            now = _later_timestamp(row["updated_at"])
+            connection.execute(
+                "UPDATE tickets SET status = ?, updated_at = ? "
+                "WHERE ticket_id = ?",
+                (status, now, ticket_id),
+            )
+        self._log_ticket_updated(ticket_id, status)
+        return {"ok": True}
+
+    def reply(self, ticket_id: str, text: str) -> dict[str, Any]:
+        """Save a staff reply and move the ticket to waiting_on_customer.
+
+        Resolved and closed tickets, missing tickets and empty reply text are
+        refused with a clear error, changing nothing and logging nothing.
+        """
+        if not isinstance(text, str) or not text.strip():
+            return {"ok": False, "error": "Reply text cannot be empty."}
+        with self._db.write_transaction() as connection:
+            row = connection.execute(
+                "SELECT status, updated_at FROM tickets WHERE ticket_id = ?",
+                (ticket_id,),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": "Ticket not found."}
+            current = row["status"]
+            if current in ("resolved", "closed"):
+                return {
+                    "ok": False,
+                    "error": "Resolved or closed tickets cannot be replied to.",
+                }
+            now = _later_timestamp(row["updated_at"])
+            connection.execute(
+                "UPDATE tickets SET staff_reply = ?, status = ?, "
+                "updated_at = ? WHERE ticket_id = ?",
+                (text, "waiting_on_customer", now, ticket_id),
+            )
+        self._log_ticket_updated(ticket_id, "waiting_on_customer")
+        return {"ok": True}
+
     def for_customer(self, customer_id: str) -> list[dict[str, Any]]:
         """Return only this customer's five visible ticket fields."""
         with self._db.connection() as connection:
@@ -234,3 +513,76 @@ class TicketDesk:
                 "created_at ASC, ticket_id ASC"
             ).fetchall()
         return [_ticket_from_row(row) for row in rows]
+
+
+def create_triaged_ticket(
+    desk: TicketDesk,
+    model: Any,
+    customer_id: str,
+    reason: str,
+    summary: str,
+    category: str = "other",
+    priority: str | None = None,
+    order_id: str | None = None,
+    chat_summary: str = "",
+    refund: dict[str, Any] | None = None,
+    message: str = "",
+) -> dict[str, Any]:
+    """Triage once, then safely create a ticket with usable triage details.
+
+    T6/R19-R23: normal tickets use the triage category, priority at least the
+    higher of the reason and triage priorities, canonical order ID, and the
+    summary capped at 120 characters. chat_flagged tickets still run triage
+    but keep category 'other' and summary 'Chat blocked 3 times', allowing
+    only a higher priority or an order ID. Any triage error or unusable answer
+    falls back to the supplied values and still saves the ticket. Uses only
+    the supplied model and never creates one.
+    """
+    triage_text = (
+        message if isinstance(message, str) and message.strip() else summary
+    )
+    fallback_category = "other" if reason == "chat_flagged" else category
+    fallback_summary = (
+        "Chat blocked 3 times" if reason == "chat_flagged" else summary
+    )
+    try:
+        triage = triage_message(triage_text, model)
+        if not isinstance(triage, TicketTriage) or not triage.summary.strip():
+            raise ValueError("Unusable triage summary.")
+    except Exception:
+        fallback_order_id = order_id
+        if fallback_order_id is None and isinstance(triage_text, str):
+            fallback_order_id = _order_id_from_text(triage_text)
+        return desk.create(
+            customer_id,
+            reason,
+            fallback_summary,
+            category=fallback_category,
+            priority=priority,
+            order_id=fallback_order_id,
+            chat_summary=chat_summary,
+            refund=refund,
+        )
+
+    merged_priority = _highest_priority(
+        REASONS.get(reason, "normal"),
+        priority,
+        triage.priority,
+    )
+    final_order_id = triage.order_id or order_id
+    if reason == "chat_flagged":
+        final_category = "other"
+        final_summary = "Chat blocked 3 times"
+    else:
+        final_category = triage.category
+        final_summary = triage.summary[:120]
+    return desk.create(
+        customer_id,
+        reason,
+        final_summary,
+        category=final_category,
+        priority=merged_priority,
+        order_id=final_order_id,
+        chat_summary=chat_summary,
+        refund=refund,
+    )
