@@ -2,7 +2,10 @@
 
 import json
 import re
-from datetime import date
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,17 +37,166 @@ def _normalize_reason(reason: str) -> str:
     return re.sub(r"[ -]+", "_", cleaned)
 
 
+def _new_sqlite_connection(db_path: str) -> sqlite3.Connection:
+    """Open one autocommit SQLite connection with a short busy timeout."""
+    connection = sqlite3.connect(
+        db_path,
+        timeout=5.0,
+        isolation_level=None,
+        check_same_thread=False,
+    )
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 5000")
+    return connection
+
+
+def _ensure_schema(connection: sqlite3.Connection) -> None:
+    """Create the shared tickets, refunds and counter tables if missing."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tickets (
+            ticket_id TEXT PRIMARY KEY,
+            customer_id TEXT,
+            order_id TEXT,
+            category TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            reason TEXT,
+            summary TEXT NOT NULL,
+            chat_summary TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            staff_reply TEXT,
+            internal_note TEXT,
+            refund_sku TEXT,
+            refund_amount INTEGER,
+            refund_reason TEXT
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS refunds (
+            refund_id TEXT PRIMARY KEY,
+            order_id TEXT,
+            sku TEXT,
+            reason TEXT,
+            amount INTEGER
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS refunded_lines (
+            order_id TEXT,
+            sku_upper TEXT,
+            PRIMARY KEY (order_id, sku_upper)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS counters (
+            name TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
+        )
+        """
+    )
+    connection.executemany(
+        "INSERT OR IGNORE INTO counters(name, value) VALUES (?, ?)",
+        (("next_ticket_number", 1), ("next_refund_number", 1)),
+    )
+
+
+def _allocate_counter(connection: sqlite3.Connection, name: str) -> int:
+    """Return the next counter value and advance it inside a transaction."""
+    row = connection.execute(
+        "SELECT value FROM counters WHERE name = ?",
+        (name,),
+    ).fetchone()
+    if row is None:
+        value = 1
+        connection.execute(
+            "INSERT INTO counters(name, value) VALUES (?, ?)",
+            (name, value + 1),
+        )
+    else:
+        value = int(row["value"])
+        connection.execute(
+            "UPDATE counters SET value = ? WHERE name = ?",
+            (value + 1, name),
+        )
+    return value
+
+
+def _now_iso() -> str:
+    """Return a non-empty ISO-8601 timestamp with microseconds."""
+    return datetime.now().isoformat(timespec="microseconds")
+
+
+class _Database:
+    """Per-instance SQLite access with short-lived file connections."""
+
+    def __init__(self, db_path: str) -> None:
+        """Create the shared schema and keep only :memory: connections alive."""
+        self.db_path = db_path
+        self._memory_connection: sqlite3.Connection | None = None
+        if db_path == ":memory:":
+            self._memory_connection = _new_sqlite_connection(db_path)
+            _ensure_schema(self._memory_connection)
+            return
+        parent = Path(db_path).parent
+        if str(parent) not in ("", "."):
+            parent.mkdir(parents=True, exist_ok=True)
+        with self.connection() as connection:
+            _ensure_schema(connection)
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        """Yield the shared connection or a fresh file connection."""
+        if self._memory_connection is not None:
+            yield self._memory_connection
+            return
+        connection = _new_sqlite_connection(self.db_path)
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    @contextmanager
+    def write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Yield a connection inside one immediate write transaction."""
+        with self.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+            else:
+                connection.execute("COMMIT")
+
+
 class Store:
     """A QuickBasket store with its own loaded data, tickets and refunds."""
 
-    def __init__(self, data_dir: str = "data", today: str | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: str = "data",
+        today: str | None = None,
+        db_path: str | None = None,
+    ) -> None:
         """Load the store data read-only and create its own empty state.
 
         `today` is the store's date as text like '2026-12-21'. When it is None
-        the date comes from config.store_today().
+        the date comes from config.store_today(). When `db_path` is given,
+        refunds, refunded lines, tickets and counters are saved in that SQLite
+        file; without it everything stays in memory exactly as before.
         """
         self.data_dir = Path(data_dir)
         self.today = today if today is not None else store_today()
+        self.db_path = str(db_path) if db_path is not None else None
+        self._db = _Database(self.db_path) if self.db_path is not None else None
 
         orders = self._load_json("orders.json")
         self._orders_by_id: dict[str, dict[str, Any]] = {
@@ -60,6 +212,56 @@ class Store:
         self.refunded_lines: set[str] = set()
         self.next_ticket_number = 1
         self.next_refund_number = 1
+        if self._db is not None:
+            self._refresh_state()
+
+    def _refresh_state(self) -> None:
+        """Load the current saved refunds, lines, tickets and counters."""
+        if self._db is None:
+            return
+        with self._db.connection() as connection:
+            refund_rows = connection.execute(
+                "SELECT refund_id, order_id, sku, reason, amount "
+                "FROM refunds ORDER BY rowid"
+            ).fetchall()
+            ticket_rows = connection.execute(
+                "SELECT ticket_id, summary, category, priority, order_id "
+                "FROM tickets ORDER BY rowid"
+            ).fetchall()
+            line_rows = connection.execute(
+                "SELECT order_id, sku_upper FROM refunded_lines"
+            ).fetchall()
+            ticket_counter = connection.execute(
+                "SELECT value FROM counters WHERE name = ?",
+                ("next_ticket_number",),
+            ).fetchone()
+            refund_counter = connection.execute(
+                "SELECT value FROM counters WHERE name = ?",
+                ("next_refund_number",),
+            ).fetchone()
+        self.refunds = [dict(row) for row in refund_rows]
+        self.tickets = [dict(row) for row in ticket_rows]
+        self.refunded_lines = {
+            f"{row['order_id']}|{row['sku_upper']}" for row in line_rows
+        }
+        self.next_ticket_number = (
+            int(ticket_counter["value"]) if ticket_counter is not None else 1
+        )
+        self.next_refund_number = (
+            int(refund_counter["value"]) if refund_counter is not None else 1
+        )
+
+    def _is_line_refunded(self, order_id: str, sku_upper: str) -> bool:
+        """Check the once-only refunded line rule in memory or SQLite."""
+        if self._db is None:
+            return f"{order_id}|{sku_upper}" in self.refunded_lines
+        with self._db.connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM refunded_lines "
+                "WHERE order_id = ? AND sku_upper = ?",
+                (order_id, sku_upper),
+            ).fetchone()
+        return row is not None
 
     def _load_json(self, filename: str) -> list[dict[str, Any]]:
         """Read one JSON data file from this store's folder without changing it."""
@@ -186,8 +388,7 @@ class Store:
                 "message": "That item is not on this order.",
             }
 
-        line_key = f"{order['order_id']}|{line['sku'].strip().upper()}"
-        if line_key in self.refunded_lines:
+        if self._is_line_refunded(order["order_id"], line["sku"].strip().upper()):
             return {
                 "eligible": False,
                 "amount": 0,
@@ -288,6 +489,14 @@ class Store:
         if line is None:
             return {"ok": False, "error": "That item is not on this order."}
 
+        if self._db is not None:
+            return self._issue_refund_file(
+                order,
+                line,
+                reason,
+                check["amount"],
+            )
+
         line_key = f"{order['order_id']}|{line['sku'].strip().upper()}"
         if line_key in self.refunded_lines:
             return {"ok": False, "error": "This item has already been refunded."}
@@ -305,8 +514,52 @@ class Store:
         self.next_refund_number += 1
         return {"ok": True, "refund_id": refund_id, "amount": check["amount"]}
 
+    def _issue_refund_file(
+        self,
+        order: dict[str, Any],
+        line: dict[str, Any],
+        reason: str,
+        amount: int,
+    ) -> dict[str, Any]:
+        """Atomically recheck, number and save one refund in SQLite."""
+        assert self._db is not None
+        order_id = order["order_id"]
+        sku_upper = line["sku"].strip().upper()
+        with self._db.write_transaction() as connection:
+            existing = connection.execute(
+                "SELECT 1 FROM refunded_lines "
+                "WHERE order_id = ? AND sku_upper = ?",
+                (order_id, sku_upper),
+            ).fetchone()
+            if existing is not None:
+                return {
+                    "ok": False,
+                    "error": "This item has already been refunded.",
+                }
+            number = _allocate_counter(connection, "next_refund_number")
+            refund_id = f"RF-{number:04d}"
+            connection.execute(
+                "INSERT INTO refunds(refund_id, order_id, sku, reason, amount) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    refund_id,
+                    order_id,
+                    line["sku"].strip(),
+                    _normalize_reason(reason),
+                    amount,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO refunded_lines(order_id, sku_upper) VALUES (?, ?)",
+                (order_id, sku_upper),
+            )
+        self._refresh_state()
+        return {"ok": True, "refund_id": refund_id, "amount": amount}
+
     def list_refunds(self) -> list[dict[str, Any]]:
         """Return all successful refunds in creation order."""
+        if self._db is not None:
+            self._refresh_state()
         return [dict(refund) for refund in self.refunds]
 
     def create_ticket(
@@ -361,6 +614,40 @@ class Store:
                     "error": "Ticket order ID is invalid or not found.",
                 }
 
+        if self._db is not None:
+            with self._db.write_transaction() as connection:
+                number = _allocate_counter(connection, "next_ticket_number")
+                ticket_id = f"T-{number:04d}"
+                now = _now_iso()
+                connection.execute(
+                    "INSERT INTO tickets("
+                    "ticket_id, customer_id, order_id, category, priority, "
+                    "status, reason, summary, chat_summary, created_at, "
+                    "updated_at, staff_reply, internal_note, refund_sku, "
+                    "refund_amount, refund_reason"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        ticket_id,
+                        None,
+                        normalized_order_id,
+                        category,
+                        priority,
+                        "open",
+                        None,
+                        summary,
+                        "",
+                        now,
+                        now,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                )
+            self._refresh_state()
+            return {"ok": True, "ticket_id": ticket_id}
+
         ticket_id = f"T-{self.next_ticket_number:04d}"
         self.tickets.append(
             {
@@ -376,4 +663,6 @@ class Store:
 
     def list_tickets(self) -> list[dict[str, Any]]:
         """Return all tickets in creation order."""
+        if self._db is not None:
+            self._refresh_state()
         return [dict(ticket) for ticket in self.tickets]
