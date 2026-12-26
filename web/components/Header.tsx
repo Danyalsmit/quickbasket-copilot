@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ApiClient, AuthError } from "@/lib/api";
 import { useChat } from "@/components/ChatContext";
@@ -11,7 +12,15 @@ const api = new ApiClient({
   },
 });
 
-export default function Header() {
+interface HeaderProps {
+  currentPage?: "chat" | "tickets";
+  showTalkToPerson?: boolean;
+}
+
+export default function Header({
+  currentPage = "chat",
+  showTalkToPerson = true,
+}: HeaderProps) {
   const router = useRouter();
   const { appendCustomerMessage, appendAssistantMessage, clearConversation } =
     useChat();
@@ -76,30 +85,51 @@ export default function Header() {
   }, [clearConversation, router]);
 
   return (
-    <header className="flex-col gap-2 p-2 border-b border-gray-200 bg-white">
-      <div className="flex flex-col gap-2 w-full">
+    <header className="app-header" role="banner">
+      <div className="top-bar">
+        <Link className="brand" href="/chat">
+          QuickBasket
+        </Link>
+        <nav className="top-actions" aria-label="Chat navigation">
+          <Link
+            className="header-button"
+            href={currentPage === "chat" ? "/tickets" : "/chat"}
+          >
+            {currentPage === "chat" ? "My tickets" : "Back to chat"}
+          </Link>
+          <button
+            type="button"
+            onClick={newChat}
+            disabled={sending}
+            className="header-button"
+          >
+            New chat
+          </button>
+          <button
+            type="button"
+            onClick={logout}
+            disabled={sending}
+            className="header-button"
+          >
+            Log out
+          </button>
+        </nav>
+      </div>
+      {showTalkToPerson && (
         <button
-          onClick={newChat}
-          disabled={sending}
-          className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-medium"
-        >
-          New chat
-        </button>
-        <button
+          type="button"
           onClick={talkToPerson}
           disabled={sending}
-          className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-medium"
+          className="handover-button"
         >
           Talk to a person
         </button>
-      </div>
-      <button
-        onClick={logout}
-        disabled={sending}
-        className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-medium text-red-600"
-      >
-        Log out
-      </button>
+      )}
+      {error && (
+        <p className="error-banner header-error" role="alert">
+          {error}
+        </p>
+      )}
     </header>
   );
 }

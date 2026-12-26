@@ -52,53 +52,60 @@ export default function LoginPage() {
   };
 
   return (
-    <main className="min-h-screen w-full page p-4">
-      <form onSubmit={handleSubmit} className="space-y-4">
-        <h1 className="text-center text-xl font-bold">QuickBasket</h1>
-        <p className="text-center text-sm text-gray-600">
-          Log in with your customer ID and the last 4 digits of your phone
-          number.
+    <main className="login-page">
+      <section className="login-card" aria-labelledby="login-heading">
+        <h1 id="login-heading" className="login-brand">
+          QuickBasket
+        </h1>
+        <p className="login-intro">
+          Ask us about your orders, delivery, and products.
         </p>
+        <form onSubmit={handleSubmit} className="login-form">
+          <div className="field">
+            <label htmlFor="customer-id">Customer ID</label>
+            <input
+              id="customer-id"
+              type="text"
+              value={customerId}
+              onChange={(event) => setCustomerId(event.target.value)}
+              placeholder="e.g. C-101"
+              disabled={loading}
+              className="text-input"
+              autoComplete="username"
+            />
+          </div>
 
-        <div className="space-y-2">
-          <label className="block text-sm font-medium">Customer ID</label>
-          <input
-            type="text"
-            value={customerId}
-            onChange={(event) => setCustomerId(event.target.value)}
-            placeholder="e.g. C-101"
+          <div className="field">
+            <label htmlFor="last-four">Last 4 phone digits</label>
+            <input
+              id="last-four"
+              type="text"
+              value={last4}
+              onChange={(event) => setLast4(event.target.value)}
+              placeholder="e.g. 4567"
+              maxLength={4}
+              disabled={loading}
+              className="text-input"
+              inputMode="numeric"
+              autoComplete="off"
+            />
+          </div>
+
+          {error && (
+            <p className="error-banner" role="alert">
+              {error}
+            </p>
+          )}
+
+          <button
+            type="submit"
             disabled={loading}
-            className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
-          />
-        </div>
-
-        <div className="space-y-2">
-          <label className="block text-sm font-medium">
-            Last 4 phone digits
-          </label>
-          <input
-            type="text"
-            value={last4}
-            onChange={(event) => setLast4(event.target.value)}
-            placeholder="e.g. 4567"
-            maxLength={4}
-            disabled={loading}
-            className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
-          />
-        </div>
-
-        {error && (
-          <p className="text-sm text-red-600 text-center">{error}</p>
-        )}
-
-        <button
-          type="submit"
-          disabled={loading}
-          className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-medium"
-        >
-          {loading ? "Signing in…" : "Log in"}
-        </button>
-      </form>
+            className="primary-button login-submit"
+          >
+            {loading ? "Signing in…" : "Log in"}
+          </button>
+        </form>
+      </section>
     </main>
   );
 }

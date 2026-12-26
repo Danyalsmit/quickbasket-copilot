@@ -1,7 +1,6 @@
 "use client";
 
-import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ApiClient, AuthError } from "@/lib/api";
 import { useChat, type ChatMessage } from "@/components/ChatContext";
@@ -21,6 +20,7 @@ export default function ChatPage() {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const newestMessageRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const token = sessionStorage.getItem("qb_token");
@@ -30,6 +30,13 @@ export default function ChatPage() {
       return;
     }
   }, [router]);
+
+  useEffect(() => {
+    newestMessageRef.current?.scrollIntoView({
+      behavior: "smooth",
+      block: "end",
+    });
+  }, [conversation, sending]);
 
   const sendMessage = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
@@ -80,73 +87,92 @@ export default function ChatPage() {
   );
 
   return (
-    <main className="min-h-screen w-full page p-4 space-y-4">
-      <h1 className="text-center text-xl font-bold">QuickBasket</h1>
+    <main className="chat-page">
       <Header />
 
-      {error && <p className="text-sm text-red-600 text-center">{error}</p>}
+      {error && (
+        <p className="error-banner chat-error" role="alert">
+          {error}
+        </p>
+      )}
 
-      <p className="text-sm text-center">
-        <Link
-          href="/tickets"
-          className="link"
-        >
-          My tickets
-        </Link>
-      </p>
-
-      <div className="flex-1 overflow-y-auto space-y-3">
-        {conversation.map((msg: ChatMessage, index: number) => (
-          <div key={index} className="max-w-full">
-            {msg.role === "customer" ? (
-              <div className="text-right">
-                <span className="inline-block text-sm text-gray-700 break-words">
-                  {msg.text}
-                </span>
-              </div>
-            ) : (
-              <div className="text-left space-y-1">
-                <span className="inline-block text-sm text-gray-800 break-words">
-                  {msg.text}
-                </span>
-                {msg.sources && msg.sources.length > 0 && (
-                  <p className="text-xs text-gray-500">
-                    From: {msg.sources.join(", ")}
-                  </p>
-                )}
-                {msg.ticket && (
-                  <p className="text-xs text-gray-500">
-                    Ticket {msg.ticket.ticket_id} — {msg.ticket.status}
-                  </p>
-                )}
-              </div>
-            )}
+      <section
+        className="conversation"
+        aria-label="Conversation"
+        aria-live="polite"
+      >
+        {conversation.length === 0 ? (
+          <div className="conversation-empty">
+            <h1>How can we help?</h1>
+            <p>Choose a question or write your own message.</p>
+            <div className="example-questions">
+              {[
+                "Where is my order?",
+                "How much is delivery?",
+                "Can I pay with card?",
+              ].map((question) => (
+                <button
+                  key={question}
+                  type="button"
+                  className="example-question"
+                  onClick={() => setInput(question)}
+                >
+                  {question}
+                </button>
+              ))}
+            </div>
           </div>
-        ))}
+        ) : (
+          conversation.map((msg: ChatMessage, index: number) => (
+            <article
+              key={index}
+              className={`message-row ${msg.role}`}
+            >
+              <div className="message-content">
+                <div className="message-bubble">
+                  <p className="message-text">{msg.text}</p>
+                </div>
+                {msg.role === "assistant" &&
+                  ((msg.sources && msg.sources.length > 0) || msg.ticket) && (
+                    <div className="message-meta">
+                      {msg.sources && msg.sources.length > 0 && (
+                        <p className="source-text">
+                          From: {msg.sources.join(", ")}
+                        </p>
+                      )}
+                      {msg.ticket && (
+                        <span className="ticket-badge">
+                          Ticket {msg.ticket.ticket_id} — {msg.ticket.status}
+                        </span>
+                      )}
+                    </div>
+                  )}
+              </div>
+            </article>
+          ))
+        )}
         {sending && (
-          <div className="text-left">
-            <span className="inline-block text-sm text-gray-500">
-              typing…
-            </span>
+          <div className="message-row assistant">
+            <span className="typing-bubble">typing…</span>
           </div>
         )}
-      </div>
+        <div ref={newestMessageRef} />
+      </section>
 
-      <form onSubmit={sendMessage} className="space-y-2">
-        <div className="relative">
-          <input
-            type="text"
-            value={input}
-            onChange={(event) => setInput(event.target.value)}
-            placeholder="Type your message…"
-            disabled={sending}
-            className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
-          />
-        </div>
+      <form onSubmit={sendMessage} className="composer">
+        <input
+          type="text"
+          value={input}
+          onChange={(event) => setInput(event.target.value)}
+          placeholder="Type your message…"
+          disabled={sending}
+          className="text-input"
+          aria-label="Your message"
+        />
         <button
           type="submit"
           disabled={sending || !input.trim()}
-          className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-medium"
+          className="primary-button send-button"
         >
           {sending ? "Sending…" : "Send"}
         </button>

@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import Link from "next/link";
 import { ApiClient, AuthError } from "@/lib/api";
 import { useChat } from "@/components/ChatContext";
+import Header from "@/components/Header";
 
 const api = new ApiClient({
   onUnauthorized: () => {
@@ -57,53 +57,55 @@ export default function TicketsPage() {
 
   if (loading) {
     return (
-      <main className="min-h-screen w-full page p-4">
-        <h1 className="text-center text-xl font-bold">My tickets</h1>
-        <p className="text-sm text-gray-500 text-center">Loading…</p>
+      <main className="content-page">
+        <Header currentPage="tickets" showTalkToPerson={false} />
+        <section className="tickets-content">
+          <h1 className="tickets-heading">My tickets</h1>
+          <p className="loading-message">Loading your tickets…</p>
+        </section>
       </main>
     );
   }
 
   return (
-    <main className="min-h-screen w-full page p-4 space-y-4">
-      <h1 className="text-center text-xl font-bold">My tickets</h1>
+    <main className="content-page">
+      <Header currentPage="tickets" showTalkToPerson={false} />
+      <section className="tickets-content" aria-labelledby="tickets-heading">
+        <h1 id="tickets-heading" className="tickets-heading">
+          My tickets
+        </h1>
 
-      {error && <p className="text-sm text-red-600 text-center">{error}</p>}
+        {error && (
+          <p className="error-banner" role="alert">
+            {error}
+          </p>
+        )}
 
-      {tickets.length === 0 && !error && (
-        <p className="text-sm text-gray-500 text-center">No tickets yet.</p>
-      )}
+        {tickets.length === 0 && !error && (
+          <p className="empty-tickets">No tickets yet.</p>
+        )}
 
-      {tickets.map((ticket) => (
-        <section
-          key={ticket.ticket_id}
-          className="border border-gray-200 rounded p-3 space-y-1 ticket-card"
-        >
-          <h2 className="text-sm font-medium">
-            Ticket {ticket.ticket_id} — {ticket.status}
-          </h2>
-          <p className="text-sm text-gray-700">{ticket.summary}</p>
-          {ticket.order_id && (
-            <p className="text-xs text-gray-500">
-              Order: {ticket.order_id}
-            </p>
-          )}
-          {ticket.staff_reply && (
-            <p className="text-sm text-gray-700">
-              Staff reply: {ticket.staff_reply}
-            </p>
-          )}
-        </section>
-      ))}
-
-      <p className="text-sm text-center">
-        <Link
-          href="/chat"
-          className="link"
-        >
-          Back to chat
-        </Link>
-      </p>
+        {tickets.map((ticket) => (
+          <article key={ticket.ticket_id} className="ticket-card">
+            <div className="ticket-card-heading">
+              <h2 className="ticket-number">Ticket {ticket.ticket_id}</h2>
+              <span className="status-badge">
+                {ticket.status.replaceAll("_", " ")}
+              </span>
+            </div>
+            <p className="ticket-summary">{ticket.summary}</p>
+            {ticket.order_id && (
+              <p className="ticket-order">Order {ticket.order_id}</p>
+            )}
+            {ticket.staff_reply && (
+              <div className="staff-reply">
+                <span className="staff-reply-label">Staff reply</span>
+                <p className="staff-reply-text">{ticket.staff_reply}</p>
+              </div>
+            )}
+          </article>
+        ))}
+      </section>
     </main>
   );
 }
