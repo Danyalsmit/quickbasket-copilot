@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ApiClient, AuthError } from "@/lib/api";
@@ -78,6 +79,15 @@ export default function ChatPage() {
       <h1 className="text-center text-xl font-bold">QuickBasket</h1>
 
       {error && <p className="text-sm text-red-600 text-center">{error}</p>}
+
+      <p className="text-sm text-center">
+        <Link
+          href="/tickets"
+          className="underline underline-offset-4 text-blue-600 hover:text-blue-700"
+        >
+          My tickets
+        </Link>
+      </p>
 
       <div className="flex-1 overflow-y-auto space-y-3">
         {conversation.map((msg, index) => (
