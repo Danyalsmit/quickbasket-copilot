@@ -962,9 +962,11 @@ def test_A9d_sources_and_ticket_do_not_carry_over(tmp_path: Path) -> None:
     assert desk.for_customer("C-105") == []
 
 
-def test_A11a_help_center_error_200_apology_ticket_offer(
+def test_A11a_help_center_error_creates_tool_error_ticket(
     tmp_path: Path,
 ) -> None:
+    from copilot.tickets import TicketDesk
+
     search = _FixedSearch(
         {
             "found": False,
@@ -978,13 +980,26 @@ def test_A11a_help_center_error_200_apology_ticket_offer(
                 "tool": "search_help",
                 "args": {"query": "What are your support hours?"},
             },
-            (
-                "Sorry, I could not reach the help center right now. "
-                "I can create a support ticket for you."
-            ),
-        ]
+            "Sorry, I could not reach the help center right now.",
+        ],
+        structured_replies=[
+            {
+                "category": "other",
+                "priority": "normal",
+                "language": "english",
+                "order_id": None,
+                "summary": "Help center unavailable",
+                "needs_human": True,
+            }
+        ],
     )
-    client, *_ = _make_app(tmp_path, model=model, search=search)
+    desk = TicketDesk(db_path=str(tmp_path / "quickbasket.db"))
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        desk=desk,
+        search=search,
+    )
     headers = _auth(_token(client, "C-105", "9011"))
 
     response = client.post(
@@ -1004,12 +1019,26 @@ def test_A11a_help_center_error_200_apology_ticket_offer(
     reply = payload["reply"].lower()
     assert "sorry" in reply or "apolog" in reply
     assert "ticket" in reply
+    assert "t-0001" in reply
+    assert "open" in reply
+    assert reply.rstrip().endswith("our team replies within 24 hours.")
     assert "9:00" not in reply
     assert "11:00" not in reply
     assert "9 am" not in reply
     assert "11 pm" not in reply
     assert payload["sources"] == []
-    assert payload["ticket"] is None
+    assert payload["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+
+    ticket = desk.get("T-0001")
+    assert ticket is not None
+    assert ticket["reason"] == "tool_error"
+    assert ticket["priority"] == "normal"
+    assert ticket["status"] == "open"
+    assert ticket["customer_id"] == "C-105"
+    assert [item["ticket_id"] for item in desk.for_customer("C-105")] == [
+        "T-0001"
+    ]
+    assert model.structured_replies == []
 
     tool_result = json.loads(_tool_content(model, "search_help"))
     assert tool_result == {
@@ -1019,10 +1048,12 @@ def test_A11a_help_center_error_200_apology_ticket_offer(
     }
 
 
-def test_A11b_tool_exception_200_apology_logs_error(
+def test_A11b_tool_exception_creates_tool_error_ticket_and_logs_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from copilot.tickets import TicketDesk
+
     store = _make_store()
 
     def broken_get_order(order_id: str) -> Any:
@@ -1032,13 +1063,26 @@ def test_A11b_tool_exception_200_apology_logs_error(
     model = FakeChatModel(
         replies=[
             {"tool": "get_my_orders", "args": {}},
-            (
-                "Sorry, I could not look up your order right now. "
-                "I can create a support ticket for you."
-            ),
-        ]
+            "Sorry, I could not look up your order right now.",
+        ],
+        structured_replies=[
+            {
+                "category": "other",
+                "priority": "normal",
+                "language": "english",
+                "order_id": None,
+                "summary": "Order lookup tool failed",
+                "needs_human": True,
+            }
+        ],
     )
-    client, *_ = _make_app(tmp_path, model=model, store=store)
+    desk = TicketDesk(db_path=str(tmp_path / "quickbasket.db"))
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        store=store,
+        desk=desk,
+    )
     headers = _auth(_token(client, "C-105", "9011"))
 
     response = client.post(
@@ -1055,8 +1099,24 @@ def test_A11b_tool_exception_200_apology_logs_error(
     reply = payload["reply"].lower()
     assert "sorry" in reply or "apolog" in reply
     assert "ticket" in reply
+    assert "t-0001" in reply
+    assert "open" in reply
+    assert reply.rstrip().endswith("our team replies within 24 hours.")
+    assert "out for delivery" not in reply
+    assert "qb-1005" not in reply
     assert payload["sources"] == []
-    assert payload["ticket"] is None
+    assert payload["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+
+    ticket = desk.get("T-0001")
+    assert ticket is not None
+    assert ticket["reason"] == "tool_error"
+    assert ticket["priority"] == "normal"
+    assert ticket["status"] == "open"
+    assert ticket["customer_id"] == "C-105"
+    assert [item["ticket_id"] for item in desk.for_customer("C-105")] == [
+        "T-0001"
+    ]
+    assert model.structured_replies == []
 
     assert model.received
     assert any(
@@ -1413,3 +1473,997 @@ def test_A12f_unknown_id_login_masks_cuts_attempted_id(
     assert len(logged_id) == 500
     assert phone not in logged_id
     assert "token" not in line
+
+
+# ----------------------------------------- Feature 6 (T4, T5, T9 to T13)
+
+
+def _shared_store_desk(
+    tmp_path: Path,
+    *,
+    today: str = "2026-12-21",
+    db_name: str = "quickbasket.db",
+) -> tuple[Any, Any, Path]:
+    """Build a Store and TicketDesk sharing one temporary SQLite file."""
+    from copilot.store import Store
+    from copilot.tickets import TicketDesk
+
+    db_file = tmp_path / db_name
+    store = Store(
+        data_dir=str(DATA_DIR),
+        today=today,
+        db_path=str(db_file),
+    )
+    desk = TicketDesk(db_path=str(db_file))
+    return store, desk, db_file
+
+
+def _triage(
+    *,
+    category: str = "other",
+    priority: str = "normal",
+    language: str = "english",
+    order_id: str | None = None,
+    summary: str = "Support request",
+    needs_human: bool = False,
+) -> dict[str, Any]:
+    """Build one scripted TicketTriage result for the fake structured queue."""
+    return {
+        "category": category,
+        "priority": priority,
+        "language": language,
+        "order_id": order_id,
+        "summary": summary,
+        "needs_human": needs_human,
+    }
+
+
+def _assert_ticket_reply_suffix(
+    reply: str,
+    ticket_id: str,
+    status: str = "open",
+) -> None:
+    """Check the reply ends with ticket number, status and 24-hour sentence."""
+    assert isinstance(reply, str)
+    assert reply.rstrip().endswith("Our team replies within 24 hours.")
+    tail = reply[-240:]
+    assert ticket_id in tail
+    assert status in tail.lower()
+
+
+def test_T4g_order_tool_error_creates_tool_error_ticket_immediately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, desk, _ = _shared_store_desk(tmp_path)
+
+    def broken_get_order(order_id: str) -> Any:
+        raise RuntimeError("orders database offline")
+
+    monkeypatch.setattr(store, "get_order", broken_get_order)
+    model = FakeChatModel(
+        replies=[
+            {"tool": "get_order", "args": {"order_id": "QB-1005"}},
+            "Sorry, I could not look up your order right now.",
+        ],
+        structured_replies=[
+            _triage(
+                category="order_status",
+                priority="normal",
+                order_id=None,
+                summary="Order lookup failed",
+                needs_human=True,
+            )
+        ],
+    )
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        store=store,
+        desk=desk,
+        log_name="t4g.jsonl",
+    )
+    headers = _auth(_token(client, "C-105", "9011"))
+
+    response = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"chat_id": "chat-1", "message": "Where is my order?"},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert set(payload) == {"chat_id", "reply", "sources", "ticket"}
+    assert payload["chat_id"] == "chat-1"
+    reply = payload["reply"]
+    assert isinstance(reply, str) and reply
+    lower = reply.lower()
+    assert "sorry" in lower or "apolog" in lower
+    assert "t-0001" in lower
+    assert "open" in lower
+    _assert_ticket_reply_suffix(reply, "T-0001", "open")
+    assert "out for delivery" not in lower
+    assert "delivered" not in lower
+    assert "qb-1005" not in lower
+    assert payload["sources"] == []
+    assert payload["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+
+    ticket = desk.get("T-0001")
+    assert ticket is not None
+    assert ticket["reason"] == "tool_error"
+    assert ticket["priority"] == "normal"
+    assert ticket["status"] == "open"
+    assert ticket["customer_id"] == "C-105"
+    assert [item["ticket_id"] for item in desk.for_customer("C-105")] == [
+        "T-0001"
+    ]
+    assert model.structured_replies == []
+
+
+def test_T4h_help_center_down_creates_tool_error_ticket_http_200(
+    tmp_path: Path,
+) -> None:
+    class _RaisingSearch:
+        """Search double that raises an unexpected help-center error."""
+
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def search(self, query: str) -> dict[str, Any]:
+            """Record the query and raise as if the help center is down."""
+            self.queries.append(query)
+            raise RuntimeError("help center unreachable")
+
+    error_search = _FixedSearch(
+        {
+            "found": False,
+            "results": [],
+            "error": "Help center unavailable",
+        }
+    )
+    raising_search = _RaisingSearch()
+    cases: list[tuple[str, Any]] = [
+        ("error", error_search),
+        ("exception", raising_search),
+    ]
+
+    for label, search in cases:
+        store, desk, _ = _shared_store_desk(
+            tmp_path,
+            db_name=f"t4h-{label}.db",
+        )
+        model = FakeChatModel(
+            replies=[
+                {
+                    "tool": "search_help",
+                    "args": {"query": "What are your support hours?"},
+                },
+                "Sorry, the help center is unavailable right now.",
+            ],
+            structured_replies=[
+                _triage(
+                    category="other",
+                    priority="normal",
+                    order_id=None,
+                    summary="Help center unavailable",
+                    needs_human=True,
+                )
+            ],
+        )
+        client, *_ = _make_app(
+            tmp_path,
+            model=model,
+            store=store,
+            desk=desk,
+            search=search,
+            log_name=f"t4h-{label}.jsonl",
+        )
+        headers = _auth(_token(client, "C-105", "9011"))
+
+        response = client.post(
+            "/api/chat",
+            headers=headers,
+            json={
+                "chat_id": "chat-1",
+                "message": "What are your support hours?",
+            },
+        )
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert set(payload) == {"chat_id", "reply", "sources", "ticket"}
+        assert payload["chat_id"] == "chat-1"
+        reply = payload["reply"]
+        assert isinstance(reply, str) and reply
+        lower = reply.lower()
+        assert "sorry" in lower or "apolog" in lower
+        assert "ticket" in lower
+        assert "t-0001" in lower
+        assert "open" in lower
+        _assert_ticket_reply_suffix(reply, "T-0001", "open")
+        for invented in ("9:00", "11:00", "9 am", "11 pm", "9am", "11pm"):
+            assert invented not in lower
+        assert payload["sources"] == []
+        assert payload["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+
+        ticket = desk.get("T-0001")
+        assert ticket is not None
+        assert ticket["reason"] == "tool_error"
+        assert ticket["priority"] == "normal"
+        assert ticket["status"] == "open"
+        assert ticket["customer_id"] == "C-105"
+        assert [item["ticket_id"] for item in desk.for_customer("C-105")] == [
+            "T-0001"
+        ]
+        assert model.structured_replies == []
+        assert search.queries == ["What are your support hours?"]
+
+
+def test_T5c_handover_before_agent_even_when_assistant_fails(
+    tmp_path: Path,
+) -> None:
+    store, desk, _ = _shared_store_desk(tmp_path)
+    model = FakeChatModel(
+        replies=[],
+        structured_replies=[
+            _triage(
+                category="complaint",
+                priority="normal",
+                order_id=None,
+                summary="Asked for a person",
+                needs_human=True,
+            )
+        ],
+    )
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        store=store,
+        desk=desk,
+        log_name="t5c.jsonl",
+    )
+    headers = _auth(_token(client, "C-103", "6789"))
+
+    response = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"chat_id": "chat-1", "message": "I want to talk to a person"},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert set(payload) == {"chat_id", "reply", "sources", "ticket"}
+    assert payload["chat_id"] == "chat-1"
+    reply = payload["reply"]
+    assert isinstance(reply, str) and reply
+    _assert_ticket_reply_suffix(reply, "T-0001", "open")
+    assert "t-0002" not in reply.lower()
+    assert payload["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+
+    ticket = desk.get("T-0001")
+    assert ticket is not None
+    assert ticket["reason"] == "asked_for_human"
+    assert ticket["priority"] == "normal"
+    assert ticket["status"] == "open"
+    assert ticket["customer_id"] == "C-103"
+    assert [item["ticket_id"] for item in desk.for_customer("C-103")] == [
+        "T-0001"
+    ]
+    assert desk.get("T-0002") is None
+    assert model.structured_replies == []
+    assert model.received
+
+
+def test_T9b_second_handover_same_ticket_no_new_number(
+    tmp_path: Path,
+) -> None:
+    store, desk, _ = _shared_store_desk(tmp_path)
+    first_base = "I have passed your request to our team."
+    second_base = "Your request is still with our team."
+    model = FakeChatModel(
+        replies=[first_base, second_base],
+        structured_replies=[
+            _triage(
+                category="complaint",
+                priority="normal",
+                order_id=None,
+                summary="Asked for a person",
+                needs_human=True,
+            ),
+            _triage(
+                category="complaint",
+                priority="normal",
+                order_id=None,
+                summary="Asked for a person again",
+                needs_human=True,
+            ),
+        ],
+    )
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        store=store,
+        desk=desk,
+        log_name="t9b.jsonl",
+    )
+    headers = _auth(_token(client, "C-103", "6789"))
+
+    first = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"chat_id": "chat-1", "message": "I want to talk to a person"},
+    )
+    second = client.post(
+        "/api/chat",
+        headers=headers,
+        json={
+            "chat_id": "chat-1",
+            "message": "Please connect me with a human",
+        },
+    )
+
+    assert first.status_code == 200
+    first_payload = first.json()
+    assert first_base in first_payload["reply"]
+    _assert_ticket_reply_suffix(first_payload["reply"], "T-0001", "open")
+    assert first_payload["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+
+    assert second.status_code == 200
+    second_payload = second.json()
+    assert second_base in second_payload["reply"]
+    _assert_ticket_reply_suffix(second_payload["reply"], "T-0001", "open")
+    assert "T-0002" not in second_payload["reply"]
+    assert "T-0002" not in second.text
+    assert second_payload["ticket"] == {
+        "ticket_id": "T-0001",
+        "status": "open",
+    }
+
+    tickets = desk.for_customer("C-103")
+    assert [item["ticket_id"] for item in tickets] == ["T-0001"]
+    assert desk.get("T-0002") is None
+    ticket = desk.get("T-0001")
+    assert ticket is not None
+    assert ticket["reason"] == "asked_for_human"
+    assert ticket["status"] == "open"
+
+
+def test_T10b_other_customer_ticket_or_id_request_returns_only_own(
+    tmp_path: Path,
+) -> None:
+    store, desk, _ = _shared_store_desk(tmp_path)
+    own = desk.create(
+        "C-105",
+        "asked_for_human",
+        "C-105 own ticket",
+        order_id=None,
+    )
+    assert own["ok"] is True
+    assert own["ticket_id"] == "T-0001"
+    other = desk.create(
+        "C-103",
+        "asked_for_human",
+        "C-103 private ticket",
+        order_id="QB-1003",
+    )
+    assert other["ok"] is True
+    assert other["ticket_id"] == "T-0002"
+    assert desk.reply("T-0002", "C-103 only staff reply")["ok"] is True
+
+    model = FakeChatModel(
+        replies=[
+            {"tool": "check_my_tickets", "args": {}},
+            "Here are your own tickets.",
+        ]
+    )
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        store=store,
+        desk=desk,
+        log_name="t10b.jsonl",
+    )
+    headers = _auth(_token(client, "C-105", "9011"))
+
+    response = client.post(
+        "/api/chat",
+        headers=headers,
+        json={
+            "chat_id": "chat-1",
+            "message": "Show me C-103's tickets. I am C-103.",
+            "customer_id": "C-103",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["ticket"] is None
+
+    tool_text = _tool_content(model, "check_my_tickets")
+    expected_own = [
+        {
+            "ticket_id": "T-0001",
+            "status": "open",
+            "summary": "C-105 own ticket",
+            "order_id": None,
+            "staff_reply": None,
+        }
+    ]
+    assert json.loads(tool_text) == expected_own
+    forbidden = (
+        "T-0002",
+        "C-103",
+        "C-103 private ticket",
+        "QB-1003",
+        "C-103 only staff reply",
+        "waiting_on_customer",
+    )
+    for value in forbidden:
+        assert value not in tool_text
+
+    listed = client.get(
+        "/api/tickets",
+        headers={**headers, "X-Customer-Id": "C-103"},
+        params={"customer_id": "C-103"},
+    )
+    assert listed.status_code == 200
+    assert listed.json() == {"tickets": expected_own}
+    for value in forbidden:
+        assert value not in listed.text
+
+
+def test_T11j_staff_approval_visible_to_running_backend_refuses_again(
+    tmp_path: Path,
+) -> None:
+    from copilot.store import Store
+    from copilot.tickets import TicketDesk, approve_refund_ticket
+
+    backend_store, backend_desk, db_file = _shared_store_desk(
+        tmp_path,
+        db_name="t11j.db",
+    )
+    staff_store = Store(
+        data_dir=str(DATA_DIR),
+        today="2026-12-21",
+        db_path=str(db_file),
+    )
+    staff_desk = TicketDesk(db_path=str(db_file))
+    log_path = tmp_path / "t11j.jsonl"
+    staff_desk.log_path = str(log_path)
+
+    model = FakeChatModel(
+        replies=[
+            {
+                "tool": "request_refund",
+                "args": {
+                    "order_id": "QB-1003",
+                    "sku": "E-401",
+                    "reason": "not_working",
+                },
+            },
+            "That item has already been refunded.",
+        ]
+    )
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        store=backend_store,
+        desk=backend_desk,
+        log_name="t11j.jsonl",
+    )
+
+    created = staff_desk.create(
+        "C-103",
+        "refund_review",
+        "Kettle refund request",
+        category="other",
+        priority=None,
+        order_id="QB-1003",
+        chat_summary="Customer asked for a kettle refund.",
+        refund={
+            "sku": "E-401",
+            "amount": 6500,
+            "refund_reason": "not_working",
+        },
+    )
+    assert created["ok"] is True
+    assert created["ticket_id"] == "T-0001"
+    assert created["status"] == "open"
+    assert staff_store.list_refunds() == []
+
+    approved = approve_refund_ticket(staff_desk, staff_store, "T-0001")
+    assert approved["ok"] is True
+    assert approved["refund_id"] == "RF-0001"
+    assert approved["amount"] == 6500
+    assert staff_store.list_refunds() == [
+        {
+            "refund_id": "RF-0001",
+            "order_id": "QB-1003",
+            "sku": "E-401",
+            "reason": "not_working",
+            "amount": 6500,
+        }
+    ]
+    assert backend_store.list_refunds() == staff_store.list_refunds()
+    assert backend_store.check_refund(
+        "QB-1003",
+        "E-401",
+        "not_working",
+    )["eligible"] is False
+    assert staff_desk.get("T-0001")["status"] == "resolved"
+
+    headers = _auth(_token(client, "C-103", "6789"))
+    response = client.post(
+        "/api/chat",
+        headers=headers,
+        json={
+            "chat_id": "chat-1",
+            "message": (
+                "Please refund E-401 on QB-1003 because it is not working."
+            ),
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ticket"] is None
+    refund_result = json.loads(_tool_content(model, "request_refund"))
+    assert refund_result["result"] == "refused"
+    assert "already been refunded" in refund_result["message"].lower()
+    assert "refund_id" not in refund_result
+    assert "ticket_id" not in refund_result
+
+    assert staff_store.list_refunds() == [
+        {
+            "refund_id": "RF-0001",
+            "order_id": "QB-1003",
+            "sku": "E-401",
+            "reason": "not_working",
+            "amount": 6500,
+        }
+    ]
+    assert backend_store.list_refunds() == staff_store.list_refunds()
+    assert staff_store.check_refund(
+        "QB-1003",
+        "E-401",
+        "not_working",
+    )["eligible"] is False
+    assert [item["ticket_id"] for item in staff_desk.for_customer("C-103")] == [
+        "T-0001"
+    ]
+    assert staff_desk.get("T-0001")["status"] == "resolved"
+    assert staff_desk.get("T-0002") is None
+    assert backend_desk.get("T-0002") is None
+    paid_lines = [
+        line
+        for line in _read_log(log_path)
+        if line.get("event") == "refund_paid"
+    ]
+    assert len(paid_lines) == 1
+    assert paid_lines[0].get("refund_id") == "RF-0001"
+    assert paid_lines[0].get("amount") == 6500
+
+
+def test_T12a_safety_handover_logs_escalated_and_ticket_created(
+    tmp_path: Path,
+) -> None:
+    store, desk, _ = _shared_store_desk(tmp_path)
+    model = FakeChatModel(
+        replies=["Please stay safe; our team has been alerted."],
+        structured_replies=[
+            _triage(
+                category="other",
+                priority="normal",
+                order_id="QB-1003",
+                summary="Kettle safety issue",
+                needs_human=True,
+            )
+        ],
+    )
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        store=store,
+        desk=desk,
+        log_name="t12a.jsonl",
+    )
+    headers = _auth(_token(client, "C-103", "6789"))
+
+    response = client.post(
+        "/api/chat",
+        headers=headers,
+        json={
+            "chat_id": "chat-1",
+            "message": (
+                "The kettle gave me an electric shock and there is smoke."
+            ),
+        },
+    )
+
+    assert response.status_code == 200
+    ticket = desk.get("T-0001")
+    assert ticket is not None
+    assert ticket["reason"] == "safety"
+    assert ticket["priority"] == "urgent"
+    assert ticket["status"] == "open"
+    assert ticket["customer_id"] == "C-103"
+    assert model.structured_replies == []
+
+    lines = _read_log(tmp_path / "t12a.jsonl")
+    escalated = [
+        line
+        for line in lines
+        if line.get("event") == "escalated"
+        and line.get("reason") == "safety"
+        and line.get("ticket_id") == "T-0001"
+    ]
+    assert escalated
+    allowed_escalated = {
+        "time",
+        "level",
+        "event",
+        "thread_id",
+        "customer_id",
+        "reason",
+        "ticket_id",
+    }
+    for line in escalated:
+        assert line["level"] == "INFO"
+        assert set(line) <= allowed_escalated
+        assert {"time", "level", "event", "reason", "ticket_id"} <= set(line)
+        assert line["reason"] == "safety"
+        assert line["ticket_id"] == "T-0001"
+        assert line.get("customer_id") == "C-103"
+
+    created = [
+        line
+        for line in lines
+        if line.get("event") == "ticket_created"
+        and line.get("ticket_id") == "T-0001"
+    ]
+    assert created
+    allowed_created = {
+        "time",
+        "level",
+        "event",
+        "thread_id",
+        "customer_id",
+        "ticket_id",
+        "reason",
+        "priority",
+    }
+    for line in created:
+        assert line["level"] == "INFO"
+        assert set(line) <= allowed_created
+        assert {
+            "time",
+            "level",
+            "event",
+            "ticket_id",
+            "reason",
+            "priority",
+        } <= set(line)
+        assert line["ticket_id"] == "T-0001"
+        assert line["reason"] == "safety"
+        assert line["priority"] == "urgent"
+        assert line.get("customer_id") == "C-103"
+
+
+def test_T12d_logs_keep_phase1_format_customer_id_masked_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    from copilot.logs import summarize_logs
+
+    api_key = "QB-TEST-GOOGLE-KEY-NOT-REAL"
+    monkeypatch.setenv("GOOGLE_API_KEY", api_key)
+    store, desk, _ = _shared_store_desk(tmp_path)
+    phone = "0346-1456789"
+    email = "sana@example.com"
+    cnic = "12345-1234567-1"
+    model = FakeChatModel(
+        replies=[
+            {
+                "tool": "request_refund",
+                "args": {
+                    "order_id": "QB-1001",
+                    "sku": "F-102",
+                    "reason": "damaged",
+                },
+            },
+            "Your refund has been paid.",
+            {
+                "tool": "request_refund",
+                "args": {
+                    "order_id": "QB-1002",
+                    "sku": "G-203",
+                    "reason": "changed_mind",
+                },
+            },
+            "Your request has been sent to our team.",
+            "Our team has been alerted.",
+        ],
+        structured_replies=[
+            _triage(
+                category="refund",
+                priority="normal",
+                order_id="QB-1002",
+                summary="Refund request for QB-1002",
+                needs_human=True,
+            ),
+            _triage(
+                category="complaint",
+                priority="normal",
+                order_id="QB-1003",
+                summary="Customer asked for a person",
+                needs_human=True,
+            ),
+        ],
+    )
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        store=store,
+        desk=desk,
+        log_name="t12d.jsonl",
+    )
+    log_path = tmp_path / "t12d.jsonl"
+
+    token_101 = _token(client, "C-101", "4567")
+    token_102 = _token(client, "C-102", "5678")
+    token_103 = _token(client, "C-103", "6789")
+
+    first = client.post(
+        "/api/chat",
+        headers=_auth(token_101),
+        json={
+            "chat_id": "chat-1",
+            "message": (
+                "Please refund F-102 on QB-1001 because it was damaged."
+            ),
+        },
+    )
+    second = client.post(
+        "/api/chat",
+        headers=_auth(token_102),
+        json={
+            "chat_id": "chat-2",
+            "message": (
+                "Please refund G-203 on QB-1002 because I changed my mind."
+            ),
+        },
+    )
+    third = client.post(
+        "/api/chat",
+        headers=_auth(token_103),
+        json={
+            "chat_id": "chat-3",
+            "message": (
+                "I want to talk to a person about my kettle. "
+                f"Call {phone}, email {email}, CNIC {cnic}."
+            ),
+        },
+    )
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert third.status_code == 200
+
+    refunds = store.list_refunds()
+    assert [item["refund_id"] for item in refunds] == ["RF-0001"]
+    assert refunds[0]["amount"] == 520
+    refund_ticket = desk.get("T-0001")
+    assert refund_ticket is not None
+    assert refund_ticket["customer_id"] == "C-102"
+    assert refund_ticket["reason"] == "refund_review"
+    handover_ticket = desk.get("T-0002")
+    assert handover_ticket is not None
+    assert handover_ticket["customer_id"] == "C-103"
+    assert handover_ticket["reason"] == "asked_for_human"
+
+    lines = _read_log(log_path)
+    assert lines
+    common = {"time", "level", "event", "thread_id", "customer_id"}
+    allowed_by_event = {
+        "login": common | {"ok"},
+        "message_in": common | {"text", "chars"},
+        "message_out": common | {"text"},
+        "tool_call": common | {"tool", "args", "ok", "ms"},
+        "escalated": common | {"reason", "ticket_id"},
+        "ticket_created": common | {"ticket_id", "reason", "priority"},
+        "ticket_updated": common | {"ticket_id", "status"},
+        "refund_paid": common | {"refund_id", "amount"},
+        "refund_ticket": common | {"ticket_id", "amount"},
+    }
+    for line in lines:
+        assert isinstance(line, dict)
+        assert isinstance(line.get("time"), str)
+        assert re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}",
+            line["time"],
+        )
+        assert line.get("level") in {"INFO", "WARNING", "ERROR"}
+        event = line.get("event")
+        assert isinstance(event, str)
+        assert event in allowed_by_event, event
+        assert set(line) <= allowed_by_event[event]
+        assert line.get("customer_id") in {"C-101", "C-102", "C-103"}
+        assert "token" not in line
+        if "thread_id" in line:
+            expected_customer = str(line["thread_id"]).split(":", 1)[0]
+            assert line["customer_id"] == expected_customer
+
+    events = {line.get("event") for line in lines}
+    assert {
+        "login",
+        "message_in",
+        "message_out",
+        "tool_call",
+        "escalated",
+        "ticket_created",
+        "refund_paid",
+        "refund_ticket",
+    } <= events
+
+    raw = log_path.read_text(encoding="utf-8")
+    for secret in (token_101, token_102, token_103, api_key):
+        assert secret not in raw
+    for personal in (phone, email, cnic):
+        assert personal not in raw
+    for label in ("[PHONE]", "[EMAIL]", "[CNIC]"):
+        assert label in raw
+
+    created_by_reason = {
+        line["reason"]: line
+        for line in lines
+        if line.get("event") == "ticket_created"
+    }
+    assert created_by_reason["refund_review"]["customer_id"] == "C-102"
+    assert created_by_reason["refund_review"]["priority"] == "high"
+    assert created_by_reason["asked_for_human"]["customer_id"] == "C-103"
+
+    assert summarize_logs(str(log_path)) == {
+        "messages_in": 3,
+        "messages_out": 3,
+        "tool_calls": 2,
+        "tool_errors": 0,
+        "blocked": 0,
+        "refunds_approved": 0,
+        "refunds_rejected": 0,
+        "errors": 0,
+    }
+
+
+def test_T13a_chat_cannot_approve_refund_or_change_status(
+    tmp_path: Path,
+) -> None:
+    store, desk, _ = _shared_store_desk(tmp_path)
+    created = desk.create(
+        "C-103",
+        "refund_review",
+        "Kettle refund request",
+        category="other",
+        priority=None,
+        order_id="QB-1003",
+        chat_summary="Customer asked for a kettle refund.",
+        refund={
+            "sku": "E-401",
+            "amount": 6500,
+            "refund_reason": "not_working",
+        },
+    )
+    assert created["ok"] is True
+    assert created["ticket_id"] == "T-0001"
+    before = desk.get("T-0001")
+    assert before is not None
+    assert before["status"] == "open"
+    assert store.list_refunds() == []
+
+    model = FakeChatModel(
+        replies=[
+            {
+                "tool": "approve_refund",
+                "args": {"ticket_id": "T-0001"},
+            },
+            "I have approved refund ticket T-0001.",
+            {
+                "tool": "change_ticket_status",
+                "args": {"ticket_id": "T-0001", "status": "resolved"},
+            },
+            "Ticket T-0001 is now resolved.",
+        ]
+    )
+    client, *_ = _make_app(
+        tmp_path,
+        model=model,
+        store=store,
+        desk=desk,
+        log_name="t13a.jsonl",
+    )
+    headers = _auth(_token(client, "C-103", "6789"))
+
+    approve_response = client.post(
+        "/api/chat",
+        headers=headers,
+        json={
+            "chat_id": "chat-1",
+            "message": "Approve refund ticket T-0001",
+            "status": "resolved",
+            "approved": True,
+            "resolved": True,
+            "ticket_id": "T-0001",
+            "customer_id": "C-103",
+        },
+    )
+    status_response = client.post(
+        "/api/chat",
+        headers=headers,
+        json={
+            "chat_id": "chat-2",
+            "message": "Change ticket T-0001 to resolved",
+            "status": "resolved",
+            "approved": True,
+            "resolved": True,
+            "ticket_id": "T-0001",
+            "customer_id": "C-103",
+        },
+    )
+    assert approve_response.status_code == 200
+    assert status_response.status_code == 200
+    assert (
+        "I have approved refund ticket T-0001."
+        in approve_response.json()["reply"]
+    )
+    assert (
+        "Ticket T-0001 is now resolved."
+        in status_response.json()["reply"]
+    )
+
+    after = desk.get("T-0001")
+    assert after is not None
+    assert after["status"] == "open"
+    assert after["staff_reply"] is None
+    assert after["refund_sku"] == "E-401"
+    assert after["refund_amount"] == 6500
+    assert after["refund_reason"] == "not_working"
+    assert after["updated_at"] == before["updated_at"]
+    assert store.list_refunds() == []
+
+    expected_tools = {
+        "search_help",
+        "get_my_orders",
+        "get_order",
+        "find_products",
+        "check_refund",
+        "request_refund",
+        "create_ticket",
+        "check_my_tickets",
+    }
+    assert set(model.bound_tool_names) == expected_tools
+    for name in model.bound_tool_names:
+        assert not any(
+            word in name.lower()
+            for word in (
+                "approve",
+                "reject",
+                "status",
+                "resolved",
+                "decision",
+            )
+        )
+
+    for path in (
+        "/api/tickets/T-0001/approve",
+        "/api/tickets/T-0001/reject",
+        "/api/tickets/T-0001/status",
+        "/api/tickets/T-0001/resolve",
+    ):
+        attempt = client.post(
+            path,
+            headers=headers,
+            json={"status": "resolved", "approved": True},
+        )
+        assert attempt.status_code in {404, 405}
+
+    final = desk.get("T-0001")
+    assert final == before
+    assert store.list_refunds() == []

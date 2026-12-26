@@ -9,7 +9,7 @@ from typing import Any
 
 from langchain.agents import create_agent
 from langchain.tools import ToolRuntime, tool
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
@@ -24,6 +24,7 @@ from copilot.agent import (
 )
 from copilot.safety import visible_text
 from copilot.store import Store, normalize_order_id
+from copilot.tickets import attach_refund_note, create_triaged_ticket
 
 CUSTOMER_TOOL_NAMES = [
     "search_help",
@@ -222,6 +223,7 @@ def _build_tools(
     desk: Any,
     search: Any,
     customers: dict[str, dict[str, Any]],
+    model: Any = None,
 ) -> list[BaseTool]:
     """Build the eight session-bound customer tools for supplied parts."""
 
@@ -346,16 +348,139 @@ def _build_tools(
             check = _unknown_refund_result()
         else:
             check = store.check_refund(owned_id, sku, reason)
-        if check.get("eligible") is True:
+        if check.get("eligible") is not True:
             return _json_text(
-                {"result": "refused", "message": _REFUND_NOT_AVAILABLE_MESSAGE}
+                {
+                    "result": "refused",
+                    "message": str(check.get("message", "Order not found.")),
+                }
             )
-        return _json_text(
-            {
-                "result": "refused",
-                "message": str(check.get("message", "Order not found.")),
-            }
+
+        amount = check.get("amount")
+        if not isinstance(amount, int) or isinstance(amount, bool):
+            return _json_text(
+                {
+                    "result": "refused",
+                    "message": "Refund amount is invalid.",
+                }
+            )
+        if amount <= 1000:
+            issued = store.issue_refund(owned_id, sku, reason)
+            if issued.get("ok") is not True:
+                return _json_text(
+                    {
+                        "result": "refused",
+                        "message": str(
+                            issued.get("error", "Refund was refused.")
+                        ),
+                    }
+                )
+            refund_id = issued["refund_id"]
+            paid_amount = issued["amount"]
+            desk.log_refund_paid(refund_id, paid_amount, customer_id)
+            return _json_text(
+                {
+                    "result": "paid",
+                    "refund_id": refund_id,
+                    "amount": paid_amount,
+                }
+            )
+
+        clean_sku = str(sku).strip()
+        clean_reason = str(reason).strip()
+        existing = desk.open_ticket_for_order(customer_id, owned_id)
+        if existing is None:
+            summary = f"Refund request for {clean_sku} on {owned_id}"
+            created = create_triaged_ticket(
+                desk,
+                model,
+                customer_id,
+                "refund_review",
+                summary,
+                category="refund",
+                priority="high",
+                order_id=owned_id,
+                refund={
+                    "sku": clean_sku,
+                    "amount": amount,
+                    "refund_reason": clean_reason,
+                },
+                message=summary,
+            )
+            if created.get("ok") is not True:
+                return _json_text(
+                    {
+                        "result": "refused",
+                        "message": str(
+                            created.get("error", "Could not create ticket.")
+                        ),
+                    }
+                )
+            return _json_text(
+                {
+                    "result": "ticket",
+                    "ticket_id": created["ticket_id"],
+                    "status": created["status"],
+                    "amount": amount,
+                }
+            )
+
+        has_refund_details = (
+            existing.get("refund_sku") not in (None, "")
+            and existing.get("refund_amount") is not None
+            and existing.get("refund_reason") not in (None, "")
         )
+        if not has_refund_details:
+            attached = desk.attach_refund_details(
+                existing["ticket_id"],
+                clean_sku,
+                amount,
+                clean_reason,
+            )
+            if attached.get("ok") is not True:
+                return _json_text(
+                    {
+                        "result": "refused",
+                        "message": str(
+                            attached.get("error", "Could not update ticket.")
+                        ),
+                    }
+                )
+            return _json_text(
+                {
+                    "result": "ticket",
+                    "ticket_id": attached["ticket_id"],
+                    "status": attached["status"],
+                    "amount": amount,
+                    "existing": True,
+                }
+            )
+
+        attach_refund_note(
+            desk,
+            existing["ticket_id"],
+            clean_sku,
+            amount,
+            clean_reason,
+        )
+        existing_sku = str(existing.get("refund_sku") or "").strip().upper()
+        if existing_sku == clean_sku.upper():
+            return _json_text(
+                {
+                    "result": "ticket",
+                    "ticket_id": existing["ticket_id"],
+                    "status": existing["status"],
+                    "amount": existing.get("refund_amount", amount),
+                    "existing": True,
+                    "message": "This item is already with staff.",
+                }
+            )
+        message = (
+            f"Refund for {clean_sku} was not submitted because ticket "
+            f"{existing['ticket_id']} is {existing['status']} for another "
+            f"item. Please ask again after {existing['ticket_id']} is decided."
+        )
+        return _json_text({"result": "refused", "message": message})
 
     @tool(args_schema=_CreateTicketArgs)
     def create_ticket(
@@ -373,6 +498,13 @@ def _build_tools(
         the ticket desk result as JSON.
         """
         customer_id = _runtime_customer_id(runtime)
+        if reason not in {"not_found", "asked_for_human", "safety", "legal"}:
+            return _json_text(
+                {
+                    "ok": False,
+                    "error": "This ticket reason is not allowed.",
+                }
+            )
         normalized_order_id: str | None = None
         if order_id is not None:
             normalized_order_id = _owned_order_id(
@@ -382,14 +514,18 @@ def _build_tools(
             )
             if normalized_order_id is None:
                 return _json_text({"ok": False, "error": "Order not found."})
-        result = desk.create(
+        result = create_triaged_ticket(
+            desk,
+            model,
             customer_id,
             reason,
             summary,
             category="other",
             priority=None,
             order_id=normalized_order_id,
+            chat_summary=summary,
             refund=None,
+            message=summary,
         )
         return _json_text(result)
 
@@ -527,7 +663,23 @@ def _ticket_from_tool_messages(
             if payload.get("ok") is not True:
                 continue
         elif tool_name == "request_refund":
-            if payload.get("result") != "ticket":
+            if payload.get("result") == "ticket":
+                pass
+            elif payload.get("result") == "refused":
+                message_text = str(payload.get("message", ""))
+                ticket_match = re.search(r"\bT-\d{4}\b", message_text)
+                status_match = re.search(
+                    r"\b(open|in_progress|waiting_on_customer|resolved|closed)\b",
+                    message_text,
+                    re.IGNORECASE,
+                )
+                if ticket_match is not None and status_match is not None:
+                    ticket = {
+                        "ticket_id": ticket_match.group(0),
+                        "status": status_match.group(1).lower(),
+                    }
+                continue
+            else:
                 continue
         else:
             continue
@@ -568,7 +720,8 @@ def build_customer_agent(
     """
     saver = checkpointer if checkpointer is not None else InMemorySaver()
     thread_state: dict[str, dict[str, Any]] = {}
-    tools = _build_tools(store, desk, search, customers)
+    desk.log_path = log_path
+    tools = _build_tools(store, desk, search, customers, model)
     # Bind once at build so callers can inspect the eight bound tools.
     model.bind_tools(tools)
     agent = create_agent(
@@ -584,6 +737,7 @@ def build_customer_agent(
                 thread_state,
                 customer_id_hook=_context_customer_id,
                 desk=desk,
+                model=model,
             ),
             *_pii_middleware(),
             _model_call_limit_middleware(run_limit=8),
@@ -601,6 +755,7 @@ def build_customer_agent(
                 thread_state,
                 customer_id_hook=_context_customer_id,
                 desk=desk,
+                model=model,
             ),
         ],
     )
@@ -621,9 +776,10 @@ def chat_once(
     """
     thread_id = f"{customer_id}:{chat_id}"
     human_message = HumanMessage(content=message)
+    config = {"configurable": {"thread_id": thread_id}}
     result = agent.invoke(
         {"messages": [human_message]},
-        config={"configurable": {"thread_id": thread_id}},
+        config=config,
         context=CustomerContext(customer_id),
     )
     messages = (
@@ -635,8 +791,42 @@ def chat_once(
         messages,
         human_message.id,
     )
+    ticket = _ticket_from_tool_messages(tool_messages)
+    refund_ticket_messages = [
+        message
+        for message in tool_messages
+        if getattr(message, "name", None) == "request_refund"
+        and isinstance(_load_tool_json(message.content), dict)
+        and _load_tool_json(message.content).get("result") == "ticket"
+    ]
+    update_state = getattr(agent, "update_state", None)
+    if (
+        ticket is not None
+        and refund_ticket_messages
+        and callable(update_state)
+    ):
+        try:
+            update_state(
+                config,
+                {
+                    "messages": [
+                        RemoveMessage(id=str(message.id))
+                        for message in refund_ticket_messages
+                        if getattr(message, "id", None)
+                    ]
+                },
+            )
+        except Exception:
+            pass
+    reply = _final_reply(messages)
+    if ticket is not None:
+        reply = (
+            f"{reply.rstrip()}\n"
+            f"Ticket {ticket['ticket_id']} is {ticket['status']}. "
+            "Our team replies within 24 hours."
+        )
     return {
-        "reply": _final_reply(messages),
+        "reply": reply,
         "sources": _sources_from_tool_messages(tool_messages),
-        "ticket": _ticket_from_tool_messages(tool_messages),
+        "ticket": ticket,
     }

@@ -16,6 +16,7 @@ from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from pinecone import Pinecone
 
 DEFAULT_STORE_TODAY = "2026-12-21"
+DEFAULT_DB_PATH = "db/quickbasket.db"
 DEFAULT_REQUESTS_PER_MINUTE = 6.0
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_EMBEDDING_DIM = 768
@@ -40,6 +41,15 @@ def store_today() -> str:
     """Return the store's 'today' date as text, like '2026-12-21'."""
     load_dotenv()
     return _read_setting("STORE_TODAY", DEFAULT_STORE_TODAY)
+
+
+def db_path() -> str:
+    """Return the SQLite database file path from the DB_PATH setting.
+
+    Defaults to `db/quickbasket.db` when DB_PATH is empty or missing.
+    """
+    load_dotenv()
+    return _read_setting("DB_PATH", DEFAULT_DB_PATH)
 
 
 def get_model() -> BaseChatModel:

@@ -35,6 +35,7 @@ from langgraph.config import get_config
 from copilot.logs import log_event
 from copilot.safety import check_input, visible_text
 from copilot.store import Store
+from copilot.tickets import create_triaged_ticket
 
 TOOL_NAMES = [
     "get_order",
@@ -515,17 +516,33 @@ def _record_block(
     *,
     customer_id: str | None = None,
     desk: Any = None,
+    model: Any = None,
+    message: str = "",
 ) -> None:
     """Count one blocked message and flag the chat once at three blocks."""
     entry = _thread_state_entry(thread_state, thread_id)
     entry["blocks"] = int(entry.get("blocks", 0)) + 1
     if entry["blocks"] < 3 or entry.get("flagged"):
         return
-    if desk is not None and customer_id is not None:
+    if desk is not None and customer_id is not None and model is not None:
+        result = create_triaged_ticket(
+            desk,
+            model,
+            customer_id,
+            "chat_flagged",
+            "Chat blocked 3 times",
+            category="other",
+            priority="high",
+            chat_summary="Chat blocked 3 times",
+            message=message,
+        )
+    elif desk is not None and customer_id is not None:
         result = desk.create(
             customer_id,
             "chat_flagged",
             "Chat blocked 3 times",
+            category="other",
+            priority="high",
         )
     else:
         result = store.create_ticket("Chat blocked 3 times", "other", "high")
@@ -551,6 +568,7 @@ class _InputGuardMiddleware(AgentMiddleware):
         thread_state: dict[str, dict[str, Any]],
         customer_id_hook: Callable[[Any], str | None] | None = None,
         desk: Any = None,
+        model: Any = None,
     ) -> None:
         """Keep the store, log path, counters and optional customer hooks."""
         super().__init__()
@@ -559,6 +577,7 @@ class _InputGuardMiddleware(AgentMiddleware):
         self.thread_state = thread_state
         self.customer_id_hook = customer_id_hook
         self.desk = desk
+        self.model = model
 
     @hook_config(can_jump_to=["end"])
     def before_model(
@@ -611,6 +630,8 @@ class _InputGuardMiddleware(AgentMiddleware):
             thread_id,
             customer_id=customer_id,
             desk=self.desk,
+            model=self.model,
+            message=raw_text,
         )
         return {
             "messages": [
@@ -670,6 +691,7 @@ def _input_guard_middleware(
     *,
     customer_id_hook: Callable[[Any], str | None] | None = None,
     desk: Any = None,
+    model: Any = None,
 ) -> AgentMiddleware:
     """Build the first middleware that guards and logs customer messages."""
     return _InputGuardMiddleware(
@@ -678,6 +700,7 @@ def _input_guard_middleware(
         thread_state,
         customer_id_hook=customer_id_hook,
         desk=desk,
+        model=model,
     )
 
 
@@ -691,6 +714,7 @@ class _LeakGuardMiddleware(AgentMiddleware):
         thread_state: dict[str, dict[str, Any]],
         customer_id_hook: Callable[[Any], str | None] | None = None,
         desk: Any = None,
+        model: Any = None,
     ) -> None:
         """Keep the store, log path, counters and optional customer hooks."""
         super().__init__()
@@ -699,6 +723,7 @@ class _LeakGuardMiddleware(AgentMiddleware):
         self.thread_state = thread_state
         self.customer_id_hook = customer_id_hook
         self.desk = desk
+        self.model = model
 
     @hook_config(can_jump_to=["end"])
     def after_model(
@@ -740,6 +765,7 @@ class _LeakGuardMiddleware(AgentMiddleware):
             thread_id,
             customer_id=customer_id,
             desk=self.desk,
+            model=self.model,
         )
         return {
             "messages": [
@@ -766,6 +792,7 @@ def _leak_guard_middleware(
     *,
     customer_id_hook: Callable[[Any], str | None] | None = None,
     desk: Any = None,
+    model: Any = None,
 ) -> AgentMiddleware:
     """Build the leak guard middleware placed last in the middleware list."""
     return _LeakGuardMiddleware(
@@ -774,6 +801,7 @@ def _leak_guard_middleware(
         thread_state,
         customer_id_hook=customer_id_hook,
         desk=desk,
+        model=model,
     )
 
 
