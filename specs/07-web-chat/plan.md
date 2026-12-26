@@ -20,7 +20,8 @@ Backend behaviour the frontend must respect:
 | `web/tsconfig.json` | new | TypeScript configuration for the Next.js app |
 | `web/next.config.ts` | new | Next.js configuration, no backend proxy |
 | `web/app/layout.tsx` | new | Root layout shared by all screens; keeps conversation state alive when navigating between login/chat/tickets |
-| `web/app/globals.css` | new | One CSS file for the app, styled for a 360px phone-sized screen |
+| `web/tailwind.config.js` | new | Tailwind CSS configuration for a 360px phone-sized screen |
+| `web/postcss.config.js` | new | PostCSS configuration for Tailwind CSS |
 | `web/.env.example` | new | Non-secret example frontend settings only (`NEXT_PUBLIC_API_URL=http://localhost:8000`), no keys or secrets |
 | `web/app/page.tsx` | new | Login screen: customer ID, last 4 phone digits, Log in button and a clear failure message (W1) |
 | `web/app/chat/page.tsx` | new | Chat screen: conversation, message box, Send button, typing… while the assistant works, sources under each answer, ticket number/status; does **not** append the 24-hour sentence (backend does that) (W2, W3, W4) |
