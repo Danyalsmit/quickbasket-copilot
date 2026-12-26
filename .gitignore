@@ -16,3 +16,8 @@ logs/
 # Phase 2 (add these lines to your .gitignore)
 db/
 qdrant_data/
+
+# Feature 7: web chat
+node_modules/
+.next/
+web/.env.local
