@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ApiClient, AuthError } from "@/lib/api";
 import { useChat, type ChatMessage } from "@/app/layout";
+import Header from "@/components/Header";
 
 const api = new ApiClient({
   onUnauthorized: () => {
@@ -15,7 +16,7 @@ const api = new ApiClient({
 
 export default function ChatPage() {
   const router = useRouter();
-  const { conversation, appendCustomerMessage, appendAssistantMessage } =
+  const { conversation, appendCustomerMessage, appendAssistantMessage, clearConversation } =
     useChat();
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -57,7 +58,11 @@ export default function ChatPage() {
         );
       } catch (err) {
         if (err instanceof AuthError) {
-          // 401: the API client already cleared the token. Return to login.
+          // 401: clear everything so the next customer on this tab never sees
+          // this conversation, then return to login.
+          sessionStorage.removeItem("qb_token");
+          sessionStorage.removeItem("qb_chat_id");
+          clearConversation();
           router.replace("/");
           return;
         }
@@ -77,6 +82,7 @@ export default function ChatPage() {
   return (
     <main className="min-h-screen w-full max-w-360 mx-auto p-4 space-y-4">
       <h1 className="text-center text-xl font-bold">QuickBasket</h1>
+      <Header />
 
       {error && <p className="text-sm text-red-600 text-center">{error}</p>}
 

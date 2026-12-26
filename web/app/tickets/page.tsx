@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { ApiClient, AuthError } from "@/lib/api";
+import { useChat } from "@/app/layout";
 
 const api = new ApiClient({
   onUnauthorized: () => {
@@ -13,6 +14,7 @@ const api = new ApiClient({
 
 export default function TicketsPage() {
   const router = useRouter();
+  const { clearConversation } = useChat();
   const [tickets, setTickets] = useState<Array<{
     ticket_id: string;
     status: string;
@@ -37,7 +39,10 @@ export default function TicketsPage() {
       })
       .catch((err) => {
         if (err instanceof AuthError) {
-          // 401: API client already cleared the token. Return to login.
+          // 401: API client already cleared the token. Clear the
+          // conversation so the next customer on this tab never sees it,
+          // then return to login.
+          clearConversation();
           router.replace("/");
           return;
         }

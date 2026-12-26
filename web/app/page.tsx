@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { ApiClient } from "@/lib/api";
+import { useChat } from "@/app/layout";
 
 const api = new ApiClient({
   onUnauthorized: () => {
@@ -14,6 +15,7 @@ const api = new ApiClient({
 
 export default function LoginPage() {
   const router = useRouter();
+  const { clearConversation } = useChat();
   const [customerId, setCustomerId] = useState("");
   const [last4, setLast4] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -27,6 +29,9 @@ export default function LoginPage() {
       const response = await api.login(customerId.trim(), last4.trim());
       // Store the session token for the browser tab session.
       sessionStorage.setItem("qb_token", response.token);
+      // Clear any previous conversation so the next customer on this tab
+      // never sees it.
+      clearConversation();
       // Create a new unique chat ID for this login and go to the chat screen.
       const chatId = `chat-${Date.now()}-${Math.random()
         .toString(36)
