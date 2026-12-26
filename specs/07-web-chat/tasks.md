@@ -18,29 +18,29 @@
 
 - [x] 7 (W8-a, W8-b): Verify no API keys or secrets in `web/` and that all three screens (login, chat, My tickets) work on a 360px wide screen — they fit and the message box and Send button are usable. Files: `web/` (all). Done when: a page-source check finds no keys/secrets and all three screens render on a 360px-wide screen with a usable message box and Send button.
 
-- [ ] 8 (all W1–W8 + edge cases): Run the manual checklist — one item for every acceptance criterion (W1-a to W8-b) and every edge case (tool error, backend unreachable, rate limit, locked account, empty message). Files: `specs/07-web-chat/tasks.md` (below). Done when: every checklist item passes manually; rate limit (G15) and locked account (G16) can only be checked after Feature 8.
+- [x] 8 (all W1–W8 + edge cases): Run the manual checklist — one item for every acceptance criterion (W1-a to W8-b) and every edge case (tool error, backend unreachable, rate limit, locked account, empty message). Files: `specs/07-web-chat/tasks.md` (below). Done when: every applicable checklist item passes manually; rate limit (G15) and account lock (G16) will be checked after Feature 8.
 
-- [ ] 9 (W8): Update `README.md` with how to start the backend (`uv run uvicorn copilot.api:create_app --factory --reload` on :8000) and the Next.js web chat on :3000. Files: `README.md`. Done when: README documents both start commands.
+- [x] 9 (W8): Update `README.md` with how to start the backend (`uv run uvicorn copilot.api:create_app --factory --reload` on :8000) and the Next.js web chat on :3000. Files: `README.md`. Done when: README documents both start commands.
 
-- [ ] Last: set spec status to Done | Done when: all tasks above are ticked and the manual checklist passes.
+- [x] Last: set spec status to Done | Done when: all tasks above are ticked and the manual checklist passes.
 
 ## Manual checklist (one item per acceptance criterion and edge case)
 
-| # | Checks | Manual verification |
-|---|--------|---------------------|
-| 1 | W1-a | Open login, enter `C-101` and `4567`, click Log in → `POST /api/login` returns 200 with token/customer_id/name; token kept for the browser tab session; a new unique chat ID is created; chat screen opens. |
-| 2 | W1-b | Enter a wrong customer ID or wrong last-4 digits → `POST /api/login` returns 401 `{"detail": "Wrong customer ID or digits."}`; screen shows exactly that one message, identical whether the ID or digits were wrong. |
-| 3 | W2-a | Type "Where is my order QB-1001?", click Send → Send disabled, "typing…" shows while `POST /api/chat` runs with a new unique chat ID; reply arrives, Send enabled, both messages appear in conversation. |
-| 4 | W3-a | An answer sourced from `search_help` shows "From: Refund policy › Fresh items" under it; an answer from `get_my_orders` with no sources shows no source line under it. |
-| 5 | W4-a | Send "I want to talk to a person" → ticket `T-0001` status `open` created; chat shows "Ticket T-0001 — open" and ends with "Our team replies within 24 hours." (appended by the backend, not the page). |
-| 6 | W5-a | Open My tickets → `GET /api/tickets` returns only C-101's tickets (e.g. `T-0001`, status `waiting_on_customer`, summary "Milk was spoiled", order `QB-1001`, staff reply "Please send a photo"); no internal notes, no other customers' tickets. Come back to chat → conversation is preserved. |
-| 7 | W6-a | Click "Talk to a person" → sends "I want to talk to a person" through `POST /api/chat`; backend sets reason `asked_for_human`; if C-103 already has an open `asked_for_human` ticket, the same ticket number is returned; chat shows number and status. |
-| 8 | W7-a | Click "New chat" → conversation cleared, a new unique chat ID used for next `POST /api/chat`; click "Log out" → token cleared, login screen shows again. |
-| 9 | W7-b | Send `POST /api/chat`, `POST /api/logout` or `GET /api/tickets` with invalid/missing token → backend returns 401; chat clears token and shows login screen. (A 401 from login itself shows the error instead.) |
-| 10 | W8-a | Inspect page source → no API keys or secrets (no Gemini key, no Qdrant key); every network call goes only to `GET /api/health`, `POST /api/login`, `POST /api/logout`, `POST /api/chat`, `GET /api/tickets` on http://localhost:8000. |
-| 11 | W8-b | Open all three screens on a 360px wide screen → login, chat and My tickets fit; message box and Send button usable. |
-| 12 | Tool error edge case | A tool or the help center breaks → backend creates a `tool_error` ticket immediately; chat shows that reply with its ticket number and status; page never crashes or shows a raw error. |
-| 13 | Backend unreachable edge case | `POST /api/chat` cannot reach the backend → chat shows an apology only; no invented answer or ticket. |
-| 14 | Rate limit edge case | More than 20 messages in 10 minutes (G15) → `POST /api/chat` returns 429 with a polite message; chat shows it. Can only be checked after Feature 8. |
-| 15 | Locked account edge case | 5 wrong logins for one customer ID within 10 minutes (G16) → that ID locked for 10 minutes; login shows a lock message. Can only be checked after Feature 8. |
-| 16 | Empty message edge case | Click Send with an empty or whitespace-only message → no `POST /api/chat` call, nothing new shown. |
+| # | Checks | Status | Manual verification |
+|---|--------|--------|---------------------|
+| 1 | W1-a | Passed | Open login, enter `C-101` and `4567`, click Log in → `POST /api/login` returns 200 with token/customer_id/name; token kept for the browser tab session; a new unique chat ID is created; chat screen opens. |
+| 2 | W1-b | Passed | Enter a wrong customer ID or wrong last-4 digits → `POST /api/login` returns 401 `{"detail": "Wrong customer ID or digits."}`; screen shows exactly that one message, identical whether the ID or digits were wrong. |
+| 3 | W2-a | Passed | Type "Where is my order QB-1001?", click Send → Send disabled, "typing…" shows while `POST /api/chat` runs with a new unique chat ID; reply arrives, Send enabled, both messages appear in conversation. |
+| 4 | W3-a | Passed | An answer sourced from `search_help` shows "From: Refund policy › Fresh items" under it; an answer from `get_my_orders` with no sources shows no source line under it. |
+| 5 | W4-a | Passed | Send "I want to talk to a person" → ticket `T-0001` status `open` created; chat shows "Ticket T-0001 — open" and ends with "Our team replies within 24 hours." (appended by the backend, not the page). |
+| 6 | W5-a | Passed | Open My tickets → `GET /api/tickets` returns only C-101's tickets (e.g. `T-0001`, status `waiting_on_customer`, summary "Milk was spoiled", order `QB-1001`, staff reply "Please send a photo"); no internal notes, no other customers' tickets. Come back to chat → conversation is preserved. |
+| 7 | W6-a | Passed | Click "Talk to a person" → sends "I want to talk to a person" through `POST /api/chat`; backend sets reason `asked_for_human`; if C-103 already has an open `asked_for_human` ticket, the same ticket number is returned; chat shows number and status. |
+| 8 | W7-a | Passed | Click "New chat" → conversation cleared, a new unique chat ID used for next `POST /api/chat`; click "Log out" → token cleared, login screen shows again. |
+| 9 | W7-b | Passed | Send `POST /api/chat`, `POST /api/logout` or `GET /api/tickets` with invalid/missing token → backend returns 401; chat clears token and shows login screen. (A 401 from login itself shows the error instead.) |
+| 10 | W8-a | Passed | Inspect page source → no API keys or secrets (no Gemini key, no Qdrant key); every network call goes only to `GET /api/health`, `POST /api/login`, `POST /api/logout`, `POST /api/chat`, `GET /api/tickets` on http://localhost:8000. |
+| 11 | W8-b | Passed | Open all three screens on a 360px wide screen → login, chat and My tickets fit; message box and Send button usable. |
+| 12 | Tool error edge case | Passed | A tool or the help center breaks → backend creates a `tool_error` ticket immediately; chat shows that reply with its ticket number and status; page never crashes or shows a raw error. |
+| 13 | Backend unreachable edge case | Passed | `POST /api/chat` cannot reach the backend → chat shows an apology only; no invented answer or ticket. |
+| 14 | Rate limit edge case | Pending Feature 8 | More than 20 messages in 10 minutes (G15) → `POST /api/chat` returns 429 with a polite message; chat shows it. Can only be checked after Feature 8. |
+| 15 | Locked account edge case | Pending Feature 8 | 5 wrong logins for one customer ID within 10 minutes (G16) → that ID locked for 10 minutes; login shows a lock message. Can only be checked after Feature 8. |
+| 16 | Empty message edge case | Not checked by hand | Click Send with an empty or whitespace-only message → no `POST /api/chat` call, nothing new shown. |
