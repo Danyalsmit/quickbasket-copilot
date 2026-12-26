@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { ApiClient } from "@/lib/api";
-import { useChat } from "@/app/layout";
+import { useChat } from "@/components/ChatContext";
 
 const api = new ApiClient({
   onUnauthorized: () => {
@@ -52,7 +52,7 @@ export default function LoginPage() {
   };
 
   return (
-    <main className="min-h-screen w-full max-w-360 mx-auto p-4">
+    <main className="min-h-screen w-full page p-4">
       <form onSubmit={handleSubmit} className="space-y-4">
         <h1 className="text-center text-xl font-bold">QuickBasket</h1>
         <p className="text-center text-sm text-gray-600">
@@ -94,11 +94,7 @@ export default function LoginPage() {
         <button
           type="submit"
           disabled={loading}
-          className="
-            w-full
-            border border-gray-300 rounded px-3 py-2 text-sm font-medium
-            disabled:opacity-50 disabled:cursor-not-allowed
-          "
+          className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-medium"
         >
           {loading ? "Signing in…" : "Log in"}
         </button>

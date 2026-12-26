@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ApiClient, AuthError } from "@/lib/api";
-import { useChat, type ChatMessage } from "@/app/layout";
+import { useChat, type ChatMessage } from "@/components/ChatContext";
 import Header from "@/components/Header";
 
 const api = new ApiClient({
@@ -80,7 +80,7 @@ export default function ChatPage() {
   );
 
   return (
-    <main className="min-h-screen w-full max-w-360 mx-auto p-4 space-y-4">
+    <main className="min-h-screen w-full page p-4 space-y-4">
       <h1 className="text-center text-xl font-bold">QuickBasket</h1>
       <Header />
 
@@ -89,14 +89,14 @@ export default function ChatPage() {
       <p className="text-sm text-center">
         <Link
           href="/tickets"
-          className="underline underline-offset-4 text-blue-600 hover:text-blue-700"
+          className="link"
         >
           My tickets
         </Link>
       </p>
 
       <div className="flex-1 overflow-y-auto space-y-3">
-        {conversation.map((msg, index) => (
+        {conversation.map((msg: ChatMessage, index: number) => (
           <div key={index} className="max-w-full">
             {msg.role === "customer" ? (
               <div className="text-right">
@@ -140,17 +140,13 @@ export default function ChatPage() {
             onChange={(event) => setInput(event.target.value)}
             placeholder="Type your message…"
             disabled={sending}
-            className="w-full border border-gray-300 rounded px-3 py-2 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+            className="w-full border border-gray-300 rounded px-3 py-2 text-sm"
           />
         </div>
         <button
           type="submit"
           disabled={sending || !input.trim()}
-          className="
-            w-full
-            border border-gray-300 rounded px-3 py-2 text-sm font-medium
-            disabled:opacity-50 disabled:cursor-not-allowed
-          "
+          className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-medium"
         >
           {sending ? "Sending…" : "Send"}
         </button>

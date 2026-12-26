@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { ApiClient, AuthError } from "@/lib/api";
-import { useChat } from "@/app/layout";
+import { useChat } from "@/components/ChatContext";
 
 const api = new ApiClient({
   onUnauthorized: () => {
@@ -57,7 +57,7 @@ export default function TicketsPage() {
 
   if (loading) {
     return (
-      <main className="min-h-screen w-full max-w-360 mx-auto p-4">
+      <main className="min-h-screen w-full page p-4">
         <h1 className="text-center text-xl font-bold">My tickets</h1>
         <p className="text-sm text-gray-500 text-center">Loading…</p>
       </main>
@@ -65,7 +65,7 @@ export default function TicketsPage() {
   }
 
   return (
-    <main className="min-h-screen w-full max-w-360 mx-auto p-4 space-y-4">
+    <main className="min-h-screen w-full page p-4 space-y-4">
       <h1 className="text-center text-xl font-bold">My tickets</h1>
 
       {error && <p className="text-sm text-red-600 text-center">{error}</p>}
@@ -77,7 +77,7 @@ export default function TicketsPage() {
       {tickets.map((ticket) => (
         <section
           key={ticket.ticket_id}
-          className="border border-gray-200 rounded p-3 space-y-1"
+          className="border border-gray-200 rounded p-3 space-y-1 ticket-card"
         >
           <h2 className="text-sm font-medium">
             Ticket {ticket.ticket_id} — {ticket.status}
@@ -99,7 +99,7 @@ export default function TicketsPage() {
       <p className="text-sm text-center">
         <Link
           href="/chat"
-          className="underline underline-offset-4 text-blue-600 hover:text-blue-700"
+          className="link"
         >
           Back to chat
         </Link>

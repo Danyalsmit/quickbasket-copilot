@@ -3,7 +3,7 @@
 import { useCallback, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ApiClient, AuthError } from "@/lib/api";
-import { useChat } from "@/app/layout";
+import { useChat } from "@/components/ChatContext";
 
 const api = new ApiClient({
   onUnauthorized: () => {
@@ -76,27 +76,19 @@ export default function Header() {
   }, [clearConversation, router]);
 
   return (
-    <header className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 p-2 border-b border-gray-200 bg-white">
-      <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+    <header className="flex-col gap-2 p-2 border-b border-gray-200 bg-white">
+      <div className="flex flex-col gap-2 w-full">
         <button
           onClick={newChat}
           disabled={sending}
-          className="
-            w-full sm:w-auto
-            border border-gray-300 rounded px-3 py-2 text-sm font-medium
-            disabled:opacity-50 disabled:cursor-not-allowed
-          "
+          className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-medium"
         >
           New chat
         </button>
         <button
           onClick={talkToPerson}
           disabled={sending}
-          className="
-            w-full sm:w-auto
-            border border-gray-300 rounded px-3 py-2 text-sm font-medium
-            disabled:opacity-50 disabled:cursor-not-allowed
-          "
+          className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-medium"
         >
           Talk to a person
         </button>
@@ -104,11 +96,7 @@ export default function Header() {
       <button
         onClick={logout}
         disabled={sending}
-        className="
-          w-full sm:w-auto
-          border border-gray-300 rounded px-3 py-2 text-sm font-medium text-red-600
-          disabled:opacity-50 disabled:cursor-not-allowed
-        "
+        className="w-full border border-gray-300 rounded px-3 py-2 text-sm font-medium text-red-600"
       >
         Log out
       </button>

@@ -5,7 +5,7 @@
 > A plan says HOW. Do not add new rules here. If a rule is missing, add it to the spec first.
 
 ## 1. Approach
-Build Feature 7 as a small Next.js app with TypeScript in `web/`, served on `http://localhost:3000` (FRONTEND_ORIGIN), calling the existing FastAPI backend on `http://localhost:8000`. No UI library, no state library and no hand-written HTML pages. The frontend is a thin client over the five existing endpoints — `GET /api/health`, `POST /api/login`, `POST /api/logout`, `POST /api/chat`, `GET /api/tickets` — with no backend changes needed except setting `FRONTEND_ORIGIN=http://localhost:3000` in `.env` for CORS (confirmed in `copilot/api.py` lines 227-252). The session token is kept only for the browser tab session (sessionStorage) and cleared on logout or a 401. No API keys or secrets are read or embedded in `web/`; every frontend setting is a non-secret URL. Each screen is built once and wired to the backend client; Feature 7 has no automated web tests, so a manual checklist in `tasks.md` verifies every acceptance criterion and edge case.
+Build Feature 7 as a small Next.js app with TypeScript in `web/`, served on `http://localhost:3000` (FRONTEND_ORIGIN), calling the existing FastAPI backend on `http://localhost:8000`. No UI library, no state library, no Tailwind and no hand-written HTML pages. Styling uses real CSS in `web/app/globals.css`. The frontend is a thin client over the five existing endpoints — `GET /api/health`, `POST /api/login`, `POST /api/logout`, `POST /api/chat`, `GET /api/tickets` — with no backend changes needed except setting `FRONTEND_ORIGIN=http://localhost:3000` in `.env` for CORS (confirmed in `copilot/api.py` lines 227-252). The session token is kept only for the browser tab session (sessionStorage) and cleared on logout or a 401. No API keys or secrets are read or embedded in `web/`; every frontend setting is a non-secret URL. Each screen is built once and wired to the backend client; Feature 7 has no automated web tests, so a manual checklist in `tasks.md` verifies every acceptance criterion and edge case.
 
 Backend behaviour the frontend must respect:
 - The backend already appends the ticket number, status and "Our team replies within 24 hours." to the reply when a ticket is created or found. The page must **not** append that sentence again.
@@ -18,10 +18,10 @@ Backend behaviour the frontend must respect:
 |---|---|---|
 | `web/package.json` | new | Next.js + TypeScript app metadata and scripts (dev/build/start) |
 | `web/tsconfig.json` | new | TypeScript configuration for the Next.js app |
-| `web/next.config.ts` | new | Next.js configuration, no backend proxy |
-| `web/app/layout.tsx` | new | Root layout shared by all screens; keeps conversation state alive when navigating between login/chat/tickets |
-| `web/tailwind.config.js` | new | Tailwind CSS configuration for a 360px phone-sized screen |
-| `web/postcss.config.js` | new | PostCSS configuration for Tailwind CSS |
+| `web/next.config.js` | new | Next.js configuration, no backend proxy |
+| `web/app/layout.tsx` | new | Root layout shared by all screens; server component exporting metadata, wraps children in ChatProvider |
+| `web/components/ChatContext.tsx` | new | Client-side conversation context provider (ChatProvider, useChat) so conversation survives navigation between screens |
+| `web/app/globals.css` | new | Real CSS replacing all Tailwind utility classes; page container fills small screens, centred on desktop |
 | `web/.env.example` | new | Non-secret example frontend settings only (`NEXT_PUBLIC_API_URL=http://localhost:8000`), no keys or secrets |
 | `web/app/page.tsx` | new | Login screen: customer ID, last 4 phone digits, Log in button and a clear failure message (W1) |
 | `web/app/chat/page.tsx` | new | Chat screen: conversation, message box, Send button, typing… while the assistant works, sources under each answer, ticket number/status; does **not** append the 24-hour sentence (backend does that) (W2, W3, W4) |
@@ -29,7 +29,7 @@ Backend behaviour the frontend must respect:
 | `web/components/Header.tsx` | new | Talk to a person, New chat and Log out buttons (W6, W7) |
 | `web/lib/api.ts` | new | Thin client calling only the five existing backend endpoints on http://localhost:8000; Bearer token read from sessionStorage; 401 handling per rule above; no keys or secrets |
 | `specs/07-web-chat/tasks.md` | changed | Manual checklist: one item per acceptance criterion (W1-a to W8-b) and per edge case |
-| `.gitignore` | changed | Adds `node_modules`, `.next`, `web/.env.local` |
+| `.gitignore` | changed | Adds `node_modules`, `.next`, `web/.env.local`, `*.tsbuildinfo` |
 | `README.md` | changed | Documents how to start the backend and the Next.js web chat |
 
 Backend: no code change. The five endpoints and `frontend_origin` CORS parameter already exist in `copilot/api.py`; only `FRONTEND_ORIGIN=http://localhost:3000` must be set in `.env` for the browser to call the backend. `FRONTEND_ORIGIN` is confirmed to be read from `.env` in `copilot/api.py` lines 227-230 and applied as `allow_origins=[origin]` at lines 245-252; when empty, no CORS middleware is added. Report before starting if this is not wired as expected rather than changing the backend mid-feature.
