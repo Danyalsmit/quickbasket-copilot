@@ -869,3 +869,21 @@ def test_Regressiona_phase1_staff_copilot_keeps_policies_md() -> None:
         encoding="utf-8"
     )
     assert help_only_text not in prompt
+
+
+def test_E1a_scripted_scoring_18_of_20() -> None:
+    from evals.scoring import score_e1
+
+    results = [(f"0{i:02d}-page.md", i <= 18) for i in range(1, 21)]
+    score, details = score_e1(results)
+    assert score == 18
+    assert details["found_count"] == 18
+    assert details["not_found_count"] == 2
+
+
+def test_E1b_scripted_h19_found() -> None:
+    from evals.scoring import score_e1
+
+    results = [("19-aam-sawalat.md", True)]
+    score, _ = score_e1(results)
+    assert score == 1

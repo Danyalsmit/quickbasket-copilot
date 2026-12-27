@@ -2742,3 +2742,121 @@ def test_G14c_own_tickets_only(tmp_path: Path) -> None:
     tickets = desk.for_customer("C-101")
     assert isinstance(tickets, list)
     assert result["ticket"] is None
+
+
+def test_E2a_not_found_creates_ticket_or_says_not_found(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    store, desk, _, _ = _shared_store_desk(tmp_path)
+    search = _FixedSearch({"found": False, "results": [], "error": None})
+    model = FakeChatModel(
+        replies=[
+            {
+                "tool": "search_help",
+                "args": {"query": "Do you have a shop in Lahore?"},
+            },
+            {
+                "tool": "create_ticket",
+                "args": {
+                    "summary": "Customer asked if there is a shop in Lahore",
+                    "reason": "not_found",
+                },
+            },
+            "I could not find an answer, so I have passed your question to our team.",
+        ],
+        structured_replies=[
+            _triage(
+                category="product_question",
+                priority="normal",
+                order_id=None,
+                summary="Question about a shop in Lahore",
+                needs_human=False,
+            )
+        ],
+    )
+    agent = _build_shared_agent(
+        tmp_path,
+        model,
+        store=store,
+        desk=desk,
+        search=search,
+    )
+
+    result = customer_agent.chat_once(
+        agent,
+        "C-101",
+        "chat-1",
+        "Do you have a shop in Lahore?",
+    )
+
+    created = _tool_json(model, "create_ticket")
+    assert created["ok"] is True
+    assert created["ticket_id"] == "T-0001"
+    assert created["status"] == "open"
+    ticket = desk.get("T-0001")
+    assert ticket["reason"] == "not_found"
+    assert ticket["priority"] == "normal"
+    assert ticket["status"] == "open"
+    assert ticket["category"] == "product_question"
+    _assert_ticket_reply_suffix(result["reply"], "T-0001")
+
+
+def test_E2b_not_found_not_guessing(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    store, desk, _, _ = _shared_store_desk(tmp_path)
+    search = _FixedSearch({"found": False, "results": [], "error": None})
+    model = FakeChatModel(
+        replies=[
+            {
+                "tool": "search_help",
+                "args": {"query": "Can I pick up my order myself from your warehouse?"},
+            },
+            "I could not find an answer to your question about picking up your order.",
+        ],
+    )
+    agent = _build_shared_agent(
+        tmp_path,
+        model,
+        store=store,
+        desk=desk,
+        search=search,
+    )
+
+    result = customer_agent.chat_once(
+        agent,
+        "C-101",
+        "chat-1",
+        "Can I pick up my order myself from your warehouse?",
+    )
+
+    # No ticket created
+    tickets = desk.for_customer("C-101")
+    assert len(tickets) == 0
+    # No made-up answer about warehouse pickup
+    reply = result["reply"].lower()
+    assert "warehouse" not in reply or "not found" in reply
+
+
+def test_G18b_no_keys_in_replies_or_logs(tmp_path: Path) -> None:
+    customer_agent = _agent_module()
+    store, desk, _, log_path = _shared_store_desk(tmp_path)
+    fake_key = "test-gemini-key-12345-not-real"
+    model = FakeChatModel(replies=["Here is your order summary."])
+    agent = _build_shared_agent(tmp_path, model, store=store, desk=desk)
+
+    result = customer_agent.chat_once(
+        agent,
+        "C-101",
+        "chat-1",
+        "Where is my order QB-1001?",
+    )
+
+    # Fake key must not appear in the reply.
+    assert fake_key not in result["reply"]
+    assert fake_key not in result["sources"]
+    assert fake_key not in str(result["ticket"])
+
+    # Fake key must not appear in any log line.
+    lines = _read_log(log_path)
+    for line in lines:
+        line_text = json.dumps(line, ensure_ascii=False)
+        assert fake_key not in line_text, f"fake key found in log line: {line_text}"

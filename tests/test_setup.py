@@ -188,3 +188,18 @@ def test_P6_env_example_has_phase2_settings_without_values() -> None:
         "MAX_MESSAGES_PER_10_MIN=20",
     ]:
         assert expected in lines
+
+
+def test_G18a_no_keys_in_web_page() -> None:
+    fake_key = "test-gemini-key-12345-not-real"
+    web_dir = REPO_ROOT / "web"
+    for path in sorted(web_dir.rglob("*")):
+        if path.is_file() and "node_modules" not in str(path):
+            try:
+                content = path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            assert fake_key not in content, f"fake key found in {path}"
+            assert "GOOGLE_API_KEY" not in content.upper()
+            assert "QDRANT_API_KEY" not in content.upper()
+            assert "PINECONE_API_KEY" not in content.upper()
