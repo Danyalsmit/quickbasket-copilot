@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
@@ -743,6 +744,10 @@ def build_customer_agent(
             ),
             *_pii_middleware(),
             _model_call_limit_middleware(run_limit=8),
+            ToolCallLimitMiddleware(
+                tool_name="request_refund",
+                thread_limit=2,
+            ),
             _tool_error_middleware(
                 log_path,
                 customer_id_hook=_context_customer_id,

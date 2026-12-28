@@ -23,7 +23,7 @@
 
 - [x] 7 (G15/G16): enforce per-customer-ID message counter and wrong-login lockout in `copilot/api.py` — 20 messages per 10 minutes with 429 + `rate_limited` (WARNING) with customer_id, refused messages not counted; 5th wrong login locks for 10 minutes (401 on the 5th wrong itself), later attempts 429 even with correct digits, success after window. The backend uses `datetime.datetime.now()` via `from datetime import datetime` so tests can patch `copilot.api.datetime`. | Files: copilot/api.py | Done when: tests G15-a to G15-d and G16-a to G16-d pass; no change to existing signatures | `uv run pytest -k "test_G15 or test_G16"`
 
-- [ ] 8 (G17): wire `ToolCallLimitMiddleware(tool_name="request_refund", thread_limit=2)` into the customer agent middleware chain so `request_refund` calls are counted and a third is stopped | Files: copilot/customer_agent.py | Done when: tests G17-a to G17-c pass; reuse Phase 1 middleware pattern, do not rewrite | `uv run pytest -k "test_G17"`
+- [x] 8 (G17): wire `ToolCallLimitMiddleware(tool_name="request_refund", thread_limit=2)` into the customer agent middleware chain so `request_refund` calls are counted and a third is stopped | Files: copilot/customer_agent.py | Done when: tests G17-a to G17-c pass; reuse Phase 1 middleware pattern, do not rewrite | `uv run pytest -k "test_G17"`
 
 - [ ] 9 (eval scoring functions): write `score_e1`, `score_e2`, `score_e3` functions used by E1-a and E1-b unit tests | Files: tests/test_knowledge.py or new eval scoring module | Done when: tests E1-a and E1-b pass with scripted results | `uv run pytest -k "test_E1a or test_E1b"`
 
