@@ -25,7 +25,7 @@
 
 - [x] 8 (G17): wire `ToolCallLimitMiddleware(tool_name="request_refund", thread_limit=2)` into the customer agent middleware chain so `request_refund` calls are counted and a third is stopped | Files: copilot/customer_agent.py | Done when: tests G17-a to G17-c pass; reuse Phase 1 middleware pattern, do not rewrite | `uv run pytest -k "test_G17"`
 
-- [ ] 9 (eval scoring functions): write `score_e1`, `score_e2`, `score_e3` functions used by E1-a and E1-b unit tests | Files: tests/test_knowledge.py or new eval scoring module | Done when: tests E1-a and E1-b pass with scripted results | `uv run pytest -k "test_E1a or test_E1b"`
+- [x] 9 (eval scoring functions): write `score_e1`, `score_e2`, `score_e3` functions used by E1-a and E1-b unit tests | Files: tests/test_knowledge.py or new eval scoring module | Done when: tests E1-a and E1-b pass with scripted results | `uv run pytest -k "test_E1a or test_E1b"`
 
 - [ ] 10 (evals/run_phase2.py, then full test suite): write `evals/run_phase2.py` running the real eval run (real embeddings/Qdrant for E1-c/d; real assistant as C-101 for E2-c/d; real backend via TestClient for E3-c/d), writing scores and replies to `evals/results_phase2.md` and logs to `logs/evals_phase2.jsonl`, then run `uv run pytest` full suite | Files: evals/run_phase2.py | Done when: `uv run python -m evals.run_phase2` produces `evals/results_phase2.md` (not part of pytest), then full `uv run pytest` is green including all Phase 1 tests | `uv run pytest`
 
