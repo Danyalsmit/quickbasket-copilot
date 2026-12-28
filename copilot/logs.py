@@ -1,6 +1,7 @@
 """JSON Lines logging for the QuickBasket Support Copilot."""
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,9 @@ def log_event(
     text as received, before masking or cutting.
     """
     path = Path(path)
+    if os.getenv("VERCEL"):
+        if not (path.is_absolute() and path.parts[:2] == ("/", "tmp")):
+            path = Path("/tmp") / path.name
     path.parent.mkdir(parents=True, exist_ok=True)
 
     details = dict(fields)

@@ -208,6 +208,10 @@ def create_app(
     lifetime. ``max_messages`` is accepted for the endpoint contract without
     enforcing Feature 8 rate limits.
     """
+    if os.getenv("VERCEL"):
+        if not log_path.startswith("/tmp/"):
+            log_path = f"/tmp/{os.path.basename(log_path)}"
+
     actual_model = model if model is not None else get_model()
     actual_store = (
         store

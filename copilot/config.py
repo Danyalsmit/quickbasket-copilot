@@ -6,6 +6,7 @@ This is the only module that creates a chat model.
 
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
@@ -49,7 +50,13 @@ def db_path() -> str:
     Defaults to `db/quickbasket.db` when DB_PATH is empty or missing.
     """
     load_dotenv()
-    return _read_setting("DB_PATH", DEFAULT_DB_PATH)
+    configured = _read_setting("DB_PATH", DEFAULT_DB_PATH)
+    if os.getenv("VERCEL"):
+        path = Path(configured)
+        if path.is_absolute() and path.parts[:2] == ("/", "tmp"):
+            return str(path)
+        return "/tmp/quickbasket.db"
+    return configured
 
 
 def get_model() -> BaseChatModel:
