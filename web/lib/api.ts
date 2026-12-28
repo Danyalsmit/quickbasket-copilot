@@ -6,16 +6,9 @@
  * sent. The bearer token is read from sessionStorage and attached to
  * chat, logout and tickets requests.
  */
-const API_URL = (() => {
-  // NEXT_PUBLIC_API_URL is inlined into the client bundle at build time.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const env = (globalThis as { process?: { env?: Record<string, string> } })
-    .process?.env?.NEXT_PUBLIC_API_URL;
-  if (typeof env === "string" && env.length > 0) {
-    return env;
-  }
-  return "http://localhost:8000";
-})();
+const API_URL = (
+  process.env.NEXT_PUBLIC_API_URL || "https://quickbasket-copilot-seven.vercel.app"
+).replace(/\/+$/, "");
 
 export class ApiError extends Error {
   readonly status: number;
