@@ -2504,9 +2504,10 @@ def test_G15b_21st_returns_429_assistant_not_called(tmp_path: Path) -> None:
     for i in range(20):
         _chat_with_auth(client, token, f"chat-{i}", "Hello", model)
 
+    received_before = len(model.received)
     response = _chat_with_auth(client, token, "chat-20", "Hello", model)
     assert response.status_code == 429, response.text
-    assert model.received == [], "assistant must not be called after limit"
+    assert len(model.received) == received_before, "assistant must not be called after limit"
 
 
 def test_G15c_over_limit_429_until_window(tmp_path: Path) -> None:
@@ -2518,30 +2519,33 @@ def test_G15c_over_limit_429_until_window(tmp_path: Path) -> None:
     client, *_ = _make_app(tmp_path, model=model)
     token = _token(client, "C-101", "4567")
 
-    for i in range(20):
-        response = _chat_with_auth(
-            client, token, f"chat-{i}", "Hello", model
-        )
-        assert response.status_code == 200
-
-    # Message 21 must be refused with 429 (G15 not implemented yet).
-    response = _chat_with_auth(client, token, "chat-20", "Hello", model)
-    assert response.status_code == 429, response.text
-    assert model.received == [], "assistant must not be called after limit"
-
-    # Just before 10 minutes (9 min 59 s after the first message),
-    # still refused.
-    fixed_just_before = datetime.datetime(2026, 12, 21, 12, 9, 59)
+    fixed_start = datetime.datetime(2026, 12, 21, 12, 0, 0)
     with patch("copilot.api.datetime", create=True) as mock_datetime:
+        mock_datetime.now.return_value = fixed_start
+
+        for i in range(20):
+            response = _chat_with_auth(
+                client, token, f"chat-{i}", "Hello", model
+            )
+            assert response.status_code == 200
+
+        # Message 21 must be refused with 429.
+        received_before = len(model.received)
+        response = _chat_with_auth(client, token, "chat-20", "Hello", model)
+        assert response.status_code == 429, response.text
+        assert len(model.received) == received_before, "assistant must not be called after limit"
+
+        # Just before 10 minutes (9 min 59 s after the first message),
+        # still refused.
+        fixed_just_before = datetime.datetime(2026, 12, 21, 12, 9, 59)
         mock_datetime.now.return_value = fixed_just_before
         response = _chat_with_auth(
             client, token, "chat-before-window", "Hello", model
         )
         assert response.status_code == 429, response.text
 
-    # After the 10-minute window, accepted again.
-    fixed_after = datetime.datetime(2026, 12, 21, 12, 11, 0)
-    with patch("copilot.api.datetime", create=True) as mock_datetime:
+        # After the 10-minute window, accepted again.
+        fixed_after = datetime.datetime(2026, 12, 21, 12, 11, 0)
         mock_datetime.now.return_value = fixed_after
         response = _chat_with_auth(
             client, token, "chat-after-window", "Hello", model
@@ -2558,43 +2562,52 @@ def test_G15d_rate_limited_logged_not_counted(tmp_path: Path) -> None:
     client, *_ = _make_app(tmp_path, model=model)
     token = _token(client, "C-101", "4567")
 
-    for i in range(20):
-        _chat_with_auth(client, token, f"chat-{i}", "Hello", model)
+    fixed_start = _dt.datetime(2026, 12, 21, 12, 0, 0)
+    with patch("copilot.api.datetime", create=True) as mock_datetime:
+        mock_datetime.now.return_value = fixed_start
 
-    response = _chat_with_auth(client, token, "chat-20", "Hello", model)
-    assert response.status_code == 429
+        for i in range(20):
+            _chat_with_auth(client, token, f"chat-{i}", "Hello", model)
 
-    # Another 429 must not increase the count toward the 20-message limit.
-    response = _chat_with_auth(client, token, "chat-21", "Hello", model)
-    assert response.status_code == 429
+        response = _chat_with_auth(client, token, "chat-20", "Hello", model)
+        assert response.status_code == 429
 
-    log_path = tmp_path / "copilot.jsonl"
-    lines = []
-    if log_path.exists():
-        import json as _json
+        # Another 429 must not increase the count toward the 20-message limit.
+        response = _chat_with_auth(client, token, "chat-21", "Hello", model)
+        assert response.status_code == 429
 
-        lines = [
-            _json.loads(line)
-            for line in log_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
+        log_path = tmp_path / "copilot.jsonl"
+        lines = []
+        if log_path.exists():
+            import json as _json
+
+            lines = [
+                _json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        rate_limited = [
+            line for line in lines if line.get("event") == "rate_limited"
         ]
-    rate_limited = [
-        line for line in lines if line.get("event") == "rate_limited"
-    ]
-    assert len(rate_limited) == 2
-    for line in rate_limited:
-        assert line["level"] == "WARNING"
-        assert line["customer_id"] == "C-101"
+        assert len(rate_limited) == 2
+        for line in rate_limited:
+            assert line["level"] == "WARNING"
+            assert line["customer_id"] == "C-101"
 
-    # After the window, the count should still be 20 (refused messages
-    # were not counted), so the next message is accepted.
-    fixed_now = _dt.datetime(2026, 12, 21, 12, 11, 0)
-    with patch("copilot.logs.datetime") as mock_datetime:
+        # After the window, the count should still be 20 (refused messages
+        # were not counted), so the next 20 messages are accepted and the 21st
+        # is refused.
+        fixed_now = _dt.datetime(2026, 12, 21, 12, 11, 0)
         mock_datetime.now.return_value = fixed_now
+        for i in range(20):
+            response = _chat_with_auth(
+                client, token, f"chat-after-{i}", "Hello", model
+            )
+            assert response.status_code == 200, response.text
         response = _chat_with_auth(
-            client, token, "chat-after-window", "Hello", model
+            client, token, "chat-after-20", "Hello", model
         )
-        assert response.status_code == 200, response.text
+        assert response.status_code == 429, response.text
 
 
 def test_G16a_4_wrong_not_locked(tmp_path: Path) -> None:
@@ -2656,22 +2669,25 @@ def test_G16d_after_lock_success(tmp_path: Path) -> None:
 
     client, *_ = _make_app(tmp_path)
 
-    for i in range(5):
-        response = client.post(
-            "/api/login",
-            json={"customer_id": "C-101", "last4": "0000"},
-        )
-        assert response.status_code == 401, f"attempt {i + 1}: {response.text}"
-
-    # Locked now: correct login is refused with 429.
-    response = client.post(
-        "/api/login", json={"customer_id": "C-101", "last4": "4567"}
-    )
-    assert response.status_code == 429, response.text
-
-    # After the 10-minute lock window passes, correct login succeeds.
-    fixed_now = datetime.datetime(2026, 12, 21, 12, 11, 0)
+    fixed_now = datetime.datetime(2026, 12, 21, 12, 0, 0)
     with patch("copilot.api.datetime", create=True) as mock_datetime:
+        mock_datetime.now.return_value = fixed_now
+
+        for i in range(5):
+            response = client.post(
+                "/api/login",
+                json={"customer_id": "C-101", "last4": "0000"},
+            )
+            assert response.status_code == 401, f"attempt {i + 1}: {response.text}"
+
+        # Locked now: correct login is refused with 429.
+        response = client.post(
+            "/api/login", json={"customer_id": "C-101", "last4": "4567"}
+        )
+        assert response.status_code == 429, response.text
+
+        # After the 10-minute lock window passes, correct login succeeds.
+        fixed_now = datetime.datetime(2026, 12, 21, 12, 11, 0)
         mock_datetime.now.return_value = fixed_now
         response = client.post(
             "/api/login", json={"customer_id": "C-101", "last4": "4567"}
