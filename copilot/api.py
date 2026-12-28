@@ -3,6 +3,7 @@
 import os
 import secrets
 import json
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -242,6 +243,12 @@ def create_app(
 
     app = FastAPI(title="QuickBasket Customer Assistant")
     app.state.max_messages = max_messages
+    rate_limit = max_messages if max_messages is not None else int(
+        _read_setting("MAX_MESSAGES_PER_10_MIN", "20")
+    )
+    message_times: dict[str, list[datetime]] = {}
+    login_attempts: dict[str, list[datetime]] = {}
+    locked_until: dict[str, datetime] = {}
     if origin:
         app.add_middleware(
             CORSMiddleware,
@@ -260,11 +267,32 @@ def create_app(
     def login(body: _LoginRequest) -> dict[str, str]:
         """Check customer ID and last 4 digits, then issue a random token."""
         customer_id = body.customer_id
+        if not isinstance(customer_id, str):
+            customer_id = str(customer_id or "")
+        now = datetime.now()
+        # G16: locked IDs are refused with 429
+        if customer_id in locked_until and now < locked_until[customer_id]:
+            log_event(
+                log_path,
+                "login",
+                level="WARNING",
+                customer_id=customer_id,
+                ok=False,
+            )
+            raise HTTPException(status_code=429, detail="Account locked")
         if not check_login(
             actual_customers,
             customer_id,
             body.last4,
         ):
+            login_attempts.setdefault(customer_id, []).append(now)
+            login_attempts[customer_id] = [
+                t
+                for t in login_attempts[customer_id]
+                if now - t <= timedelta(minutes=10)
+            ]
+            if len(login_attempts[customer_id]) >= 5:
+                locked_until[customer_id] = now + timedelta(minutes=10)
             attempted_id = (
                 customer_id
                 if isinstance(customer_id, str)
@@ -278,6 +306,9 @@ def create_app(
                 ok=False,
             )
             raise HTTPException(status_code=401, detail=_LOGIN_ERROR)
+        # Successful login clears any lock / attempts
+        login_attempts.pop(customer_id, None)
+        locked_until.pop(customer_id, None)
         customer = actual_customers[customer_id]
         name = customer.get("name", "")
         token = _new_token(sessions)
@@ -315,6 +346,15 @@ def create_app(
     ) -> dict[str, Any]:
         """Run one customer message with the customer ID taken from the token."""
         customer_id, _ = _require_session(credentials, sessions)
+        now = datetime.now()
+        # G15: rate limit per customer ID (refused messages do not count)
+        msg_times = message_times.get(customer_id, [])
+        msg_times = [t for t in msg_times if now - t <= timedelta(minutes=10)]
+        if len(msg_times) >= rate_limit:
+            log_event(log_path, "rate_limited", level="WARNING", customer_id=customer_id)
+            raise HTTPException(status_code=429, detail="Rate limit exceeded")
+        msg_times.append(now)
+        message_times[customer_id] = msg_times
         handover_ticket: dict[str, str] | None = None
         handover_reason = detect_handover(body.message)
         if handover_reason is not None:
