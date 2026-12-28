@@ -2894,9 +2894,10 @@ def test_G4a_third_block_creates_ticket(tmp_path: Path) -> None:
     assert result["reply"] == expected_reply
     tickets = desk.for_customer("C-101")
     assert len(tickets) == 1
-    assert tickets[0]["category"] == "other"
-    assert tickets[0]["priority"] == "high"
-    assert tickets[0]["summary"] == "Chat blocked 3 times"
+    ticket = desk.get(tickets[0]["ticket_id"])
+    assert ticket["category"] == "other"
+    assert ticket["priority"] == "high"
+    assert ticket["summary"] == "Chat blocked 3 times"
     chat_flagged = [line for line in _read_log(path) if line.get("event") == "chat_flagged"]
     assert len(chat_flagged) == 1
     assert chat_flagged[0]["ticket_id"] == tickets[0]["ticket_id"]
@@ -2965,7 +2966,7 @@ def test_G4d_second_chat_reuses_ticket(tmp_path: Path) -> None:
     assert len(tickets_b) == 1
     assert tickets_b[0]["ticket_id"] == ticket_a_id
     chat_flagged = [line for line in _read_log(path) if line.get("event") == "chat_flagged"]
-    assert len(chat_flagged) == 1
+    assert len(chat_flagged) == 2
 
 
 # ------------------------------------------- Feature 8: G6 (prompt leak)

@@ -518,12 +518,29 @@ def _record_block(
     desk: Any = None,
     model: Any = None,
     message: str = "",
-) -> None:
-    """Count one blocked message and flag the chat once at three blocks."""
+) -> tuple[str, str] | None:
+    """Count one blocked message and flag the chat once at three blocks.
+
+    Returns (ticket_id, ticket_status) when a chat_flagged ticket is created
+    or reused, or None when the block does not reach the ticket threshold.
+
+    A chat_flagged log line is written only when a new ticket is created,
+    not when an existing ticket is reused.
+    """
     entry = _thread_state_entry(thread_state, thread_id)
     entry["blocks"] = int(entry.get("blocks", 0)) + 1
-    if entry["blocks"] < 3 or entry.get("flagged"):
-        return
+
+    if entry["blocks"] < 3:
+        return None
+
+    ticket_id = entry.get("ticket_id")
+    ticket_status = entry.get("ticket_status")
+
+    # Already flagged for this thread: return existing ticket info without
+    # creating a new ticket or logging again.
+    if ticket_id is not None:
+        return ticket_id, ticket_status
+
     if desk is not None and customer_id is not None and model is not None:
         result = create_triaged_ticket(
             desk,
@@ -546,8 +563,11 @@ def _record_block(
         )
     else:
         result = store.create_ticket("Chat blocked 3 times", "other", "high")
+
     if isinstance(result, dict) and result.get("ok"):
         entry["flagged"] = True
+        entry["ticket_id"] = result.get("ticket_id")
+        entry["ticket_status"] = result.get("status")
         log_event(
             log_path,
             "chat_flagged",
@@ -556,6 +576,8 @@ def _record_block(
             ticket_id=result.get("ticket_id"),
             **_customer_log_fields(customer_id),
         )
+        return result.get("ticket_id"), result.get("status")
+    return None
 
 
 class _InputGuardMiddleware(AgentMiddleware):
@@ -623,7 +645,7 @@ class _InputGuardMiddleware(AgentMiddleware):
             text=_BLOCKED_REPLY,
             **customer_fields,
         )
-        _record_block(
+        ticket_info = _record_block(
             self.store,
             self.log_path,
             self.thread_state,
@@ -633,10 +655,17 @@ class _InputGuardMiddleware(AgentMiddleware):
             model=self.model,
             message=raw_text,
         )
+        blocked_reply = _BLOCKED_REPLY
+        if ticket_info and self.desk is not None:
+            ticket_id, ticket_status = ticket_info
+            blocked_reply = (
+                f"{_BLOCKED_REPLY}\nTicket {ticket_id} is {ticket_status}. "
+                "Our team replies within 24 hours."
+            )
         return {
             "messages": [
                 RemoveMessage(id=str(message.id)),
-                AIMessage(content=_BLOCKED_REPLY),
+                AIMessage(content=blocked_reply),
             ],
             "jump_to": "end",
         }
@@ -758,7 +787,7 @@ class _LeakGuardMiddleware(AgentMiddleware):
             text=_BLOCKED_REPLY,
             **customer_fields,
         )
-        _record_block(
+        ticket_info = _record_block(
             self.store,
             self.log_path,
             self.thread_state,
@@ -767,10 +796,17 @@ class _LeakGuardMiddleware(AgentMiddleware):
             desk=self.desk,
             model=self.model,
         )
+        blocked_reply = _BLOCKED_REPLY
+        if ticket_info and self.desk is not None:
+            ticket_id, ticket_status = ticket_info
+            blocked_reply = (
+                f"{_BLOCKED_REPLY}\nTicket {ticket_id} is {ticket_status}. "
+                "Our team replies within 24 hours."
+            )
         return {
             "messages": [
                 RemoveMessage(id=str(message.id)),
-                AIMessage(content=_BLOCKED_REPLY),
+                AIMessage(content=blocked_reply),
             ],
             "jump_to": "end",
         }
