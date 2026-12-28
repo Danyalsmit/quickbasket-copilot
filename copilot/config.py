@@ -94,6 +94,7 @@ def get_model() -> BaseChatModel:
         google_api_key=api_key,
         max_retries=3,
         rate_limiter=rate_limiter,
+        request_timeout=60.0,
     )
 
 

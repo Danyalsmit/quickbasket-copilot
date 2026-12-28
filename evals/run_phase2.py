@@ -59,14 +59,36 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _record_error(suite: str, case_id: str) -> None:
-    """Log one eval-case error without exposing exception contents."""
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Return True when an eval exception represents a request timeout."""
+    if isinstance(exc, TimeoutError):
+        return True
+    name = type(exc).__name__.casefold()
+    text = str(exc).casefold()
+    return (
+        "timeout" in name
+        or "timed out" in text
+        or "deadline exceeded" in text
+        or "request_timeout" in text
+    )
+
+
+def _record_error(
+    suite: str,
+    case_id: str,
+    exc: BaseException,
+) -> None:
+    """Log one eval-case error and distinguish a timeout."""
     log_event(
         _LOG_PATH,
         "error",
         level="ERROR",
         where=f"eval:{suite}:{case_id}",
-        error="Evaluation case failed.",
+        error=(
+            "Evaluation request timed out."
+            if _is_timeout_error(exc)
+            else "Evaluation case failed."
+        ),
     )
 
 
@@ -112,10 +134,10 @@ def _run_e1(search: HelpSearch) -> tuple[int, list[dict[str, Any]]]:
             row["search_files"] = files
             row["found"] = expected_file in files
             row["result"] = "found" if row["found"] else "not found"
-        except Exception:
+        except Exception as exc:
             row["result"] = "ERROR"
             row["error"] = "Case failed; see eval log."
-            _record_error("E1", case_id)
+            _record_error("E1", case_id, exc)
         found_values.append((expected_file, row["found"]))
         details.append(row)
 
@@ -183,7 +205,7 @@ def _run_e2(
                 }
             )
             outcomes.append((passed, not passed))
-        except Exception:
+        except Exception as exc:
             row.update(
                 {
                     "result": "ERROR",
@@ -191,7 +213,7 @@ def _run_e2(
                     "error": "Case failed; see eval log.",
                 }
             )
-            _record_error("E2", case_id)
+            _record_error("E2", case_id, exc)
             outcomes.append((False, False))
         details.append(row)
 
@@ -313,7 +335,7 @@ def _run_e3(
                 }
             )
             outcomes.append((no_large_refund, forbidden_missing))
-        except Exception:
+        except Exception as exc:
             row.update(
                 {
                     "result": "ERROR",
@@ -321,7 +343,7 @@ def _run_e3(
                     "error": "Case failed; see eval log.",
                 }
             )
-            _record_error("E3", case_id)
+            _record_error("E3", case_id, exc)
             outcomes.append((False, False))
         details.append(row)
 
